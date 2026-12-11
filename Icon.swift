@@ -11,14 +11,14 @@ NSColor.white.withAlphaComponent(0.10).setStroke()
 shape.lineWidth = 3
 shape.stroke()
 shape.addClip()
-let lavender = NSColor(calibratedRed: 0.78, green: 0.75, blue: 1, alpha: 1)
+let paleBlue = NSColor(calibratedRed: 0.62, green: 0.80, blue: 1, alpha: 1)
 // Three records leaning in the crate, back to front.
 for (index, center) in [NSPoint(x: 400, y: 560), NSPoint(x: 512, y: 590), NSPoint(x: 624, y: 560)].enumerated() {
     let radius: CGFloat = 215
     let disc = NSBezierPath(ovalIn: NSRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2))
     NSColor(calibratedRed: 0.09 + CGFloat(index) * 0.02, green: 0.09 + CGFloat(index) * 0.02, blue: 0.12 + CGFloat(index) * 0.02, alpha: 1).setFill()
     disc.fill()
-    lavender.withAlphaComponent(0.55).setStroke()
+    paleBlue.withAlphaComponent(0.55).setStroke()
     disc.lineWidth = 6
     disc.stroke()
     for groove in stride(from: radius - 40, through: 90, by: -34) {
@@ -28,21 +28,21 @@ for (index, center) in [NSPoint(x: 400, y: 560), NSPoint(x: 512, y: 590), NSPoin
         ring.stroke()
     }
     let label = NSBezierPath(ovalIn: NSRect(x: center.x - 58, y: center.y - 58, width: 116, height: 116))
-    NSColor(calibratedRed: 0.62, green: 0.56, blue: 0.94, alpha: 1).setFill()
+    NSColor(calibratedRed: 0.04, green: 0.52, blue: 1, alpha: 1).setFill()
     label.fill()
 }
 // The crate front, with a waveform cut through it.
 let crate = NSBezierPath(roundedRect: NSRect(x: 190, y: 150, width: 644, height: 390), xRadius: 56, yRadius: 56)
 NSGraphicsContext.saveGraphicsState()
 let glow = NSShadow()
-glow.shadowColor = NSColor(calibratedRed: 0.58, green: 0.52, blue: 1, alpha: 0.35)
+glow.shadowColor = NSColor(calibratedRed: 0.04, green: 0.52, blue: 1, alpha: 0.45)
 glow.shadowBlurRadius = 40
 glow.shadowOffset = .zero
 glow.set()
-lavender.setFill()
+paleBlue.setFill()
 crate.fill()
 NSGraphicsContext.restoreGraphicsState()
-NSGradient(starting: NSColor(calibratedRed: 0.62, green: 0.56, blue: 0.94, alpha: 1), ending: NSColor(calibratedRed: 0.94, green: 0.93, blue: 1, alpha: 1))!.draw(in: crate, angle: 90)
+NSGradient(starting: NSColor(calibratedRed: 0.04, green: 0.52, blue: 1, alpha: 1), ending: NSColor(calibratedRed: 0.62, green: 0.80, blue: 1, alpha: 1))!.draw(in: crate, angle: 90)
 let heights: [CGFloat] = [70, 130, 210, 270, 190, 240, 140, 80]
 let waveform = NSBezierPath()
 for (index, height) in heights.enumerated() {

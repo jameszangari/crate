@@ -2,7 +2,50 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-let accent = Color(red: 0.56, green: 0.49, blue: 0.98)
+// The same palette as Bounce: graphite neutrals, hairline borders and macOS blue.
+let accent = Color(red: 10 / 255, green: 132 / 255, blue: 1)
+enum Theme {
+    static let background = Color(red: 0x11 / 255, green: 0x11 / 255, blue: 0x13 / 255)
+    static let surface = Color(red: 0x18 / 255, green: 0x18 / 255, blue: 0x1b / 255)
+    static let raised = Color(red: 0x1f / 255, green: 0x1f / 255, blue: 0x23 / 255)
+    static let control = Color(red: 0x27 / 255, green: 0x27 / 255, blue: 0x2c / 255)
+    static let controlHover = Color(red: 0x2c / 255, green: 0x2c / 255, blue: 0x32 / 255)
+    static let secondaryText = Color(red: 0xa1 / 255, green: 0xa1 / 255, blue: 0xaa / 255)
+}
+
+/// Bounce's secondary button: graphite fill, hairline border and a white label. Blue is kept for the main action
+/// (.borderedProminent) and for links.
+struct SecondaryButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View { StyledButton(configuration: configuration) }
+
+    private struct StyledButton: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.isEnabled) private var enabled
+        @Environment(\.controlSize) private var size
+        @State private var hovered = false
+
+        var body: some View {
+            let large = size == .large
+            let shape = RoundedRectangle(cornerRadius: large ? 9 : 7, style: .continuous)
+            configuration.label
+                .foregroundStyle(Color.primary)
+                .padding(.horizontal, large ? 14 : 10)
+                .padding(.vertical, large ? 7 : 4)
+                .background(shape.fill(configuration.isPressed ? Theme.raised : hovered && enabled ? Theme.controlHover : Theme.control))
+                .overlay(shape.strokeBorder(Color.white.opacity(0.14)))
+                .opacity(enabled ? 1 : 0.45)
+                .contentShape(shape)
+                .onHover { hovered = $0 }
+        }
+    }
+}
+
+extension View {
+    /// Small uppercase heading over a section, as in Bounce's sidebars.
+    func sectionTitle() -> some View {
+        font(.system(size: 11, weight: .semibold)).tracking(0.55).textCase(.uppercase).foregroundStyle(Theme.secondaryText)
+    }
+}
 let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Crate")
 let minorKeys = ["Abm", "Ebm", "Bbm", "Fm", "Cm", "Gm", "Dm", "Am", "Em", "Bm", "F#m", "C#m"]
 let majorKeys = ["B", "F#", "C#", "Ab", "Eb", "Bb", "F", "C", "G", "D", "A", "E"]
@@ -1387,6 +1430,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let model = AppModel()
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        // Always dark, like Bounce, so alerts and panels match the window.
+        NSApp.appearance = NSAppearance(named: .darkAqua)
         loadSettings()
     }
 
@@ -1480,7 +1525,7 @@ struct Card<Content: View>: View {
     var body: some View {
         content
             .padding(16)
-            .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .background(Theme.raised, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(Color.primary.opacity(0.07)))
     }
 }
@@ -1505,6 +1550,8 @@ struct FolderChip: View {
             }
         }
         .menuStyle(.button)
+        // Keeps the menu arrow that SecondaryButtonStyle would drop; white label like the buttons.
+        .buttonStyle(.bordered).tint(.primary)
         .fixedSize()
         .help("\(label): \(path.map(abbreviate) ?? placeholder)")
     }
@@ -1538,7 +1585,7 @@ struct DownloadView: View {
         VStack(alignment: .leading, spacing: 18) {
             Card { composer }
             HStack {
-                Text("Downloads").font(.headline)
+                Text("Downloads").sectionTitle()
                 if !store.jobs.isEmpty { Text("\(store.jobs.count)").foregroundStyle(.secondary).monospacedDigit() }
                 Spacer()
                 if store.jobs.contains(where: \.finished) {
@@ -1590,7 +1637,7 @@ struct DownloadView: View {
                 }
                 .padding(.horizontal, 12)
                 .frame(height: 40)
-                .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(Theme.background, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(linkFocused ? accent.opacity(0.8) : Color.primary.opacity(0.12), lineWidth: linkFocused ? 2 : 1))
                 if let clipboardLink, store.link.isEmpty {
                     Button {
@@ -1706,7 +1753,7 @@ struct DownloadRow: View {
             actions
         }
         .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(Theme.raised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
         .onDrag {
             guard let file = job.files.last else { return NSItemProvider() }
@@ -2260,6 +2307,8 @@ struct MatchView: View {
                         Text(store.genres.isEmpty ? "Choose genres" : MatchStore.allGenres.filter(store.genres.contains).joined(separator: ", ")).lineLimit(1)
                     }
                     .menuStyle(.button)
+                    // Keeps the menu arrow that SecondaryButtonStyle would drop; white label like the buttons.
+                    .buttonStyle(.bordered).tint(.primary)
                     .frame(maxWidth: 300, alignment: .leading)
                     .help("Crate starts from Spotify’s popular playlists in these genres")
                     Spacer(minLength: 8)
@@ -2281,7 +2330,7 @@ struct MatchView: View {
                     }
                     .padding(.horizontal, 12)
                     .frame(height: 34)
-                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .background(Theme.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                     .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(linkFocused ? accent.opacity(0.8) : Color.primary.opacity(0.12), lineWidth: linkFocused ? 2 : 1))
                     Button { store.add(); linkFocused = true } label: { Label("Add", systemImage: "plus").padding(.horizontal, 4) }
                         .controlSize(.large)
@@ -2297,7 +2346,7 @@ struct MatchView: View {
         HStack(alignment: .center, spacing: 18) {
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 8) {
-                    Text("Your music").font(.headline)
+                    Text("Your music").sectionTitle()
                     Text(trayCaption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     if !store.sources.isEmpty {
                         Menu {
@@ -2459,6 +2508,8 @@ struct MatchView: View {
                     .pickerStyle(.inline)
                 } label: { Text(store.filters.source ?? "All your music").lineLimit(1) }
                 .menuStyle(.button)
+                // Keeps the menu arrow that SecondaryButtonStyle would drop; white label like the buttons.
+                .buttonStyle(.bordered).tint(.primary)
                 .tint(store.filters.source == nil ? nil : accent)
                 .fixedSize()
                 if store.filters.active {
@@ -2480,6 +2531,8 @@ struct MatchView: View {
             .pickerStyle(.inline)
         } label: { Text(label).lineLimit(1) }
         .menuStyle(.button)
+        // Keeps the menu arrow that SecondaryButtonStyle would drop; white label like the buttons.
+        .buttonStyle(.bordered).tint(.primary)
         .tint(active ? accent : nil)
         .fixedSize()
         .help(help)
@@ -2723,7 +2776,7 @@ struct MatchRow: View {
             .fixedSize()
         }
         .padding(10)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Theme.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
     }
 
@@ -2767,8 +2820,13 @@ struct ContentView: View {
             }
         }
         .frame(minWidth: 900, minHeight: 620)
+        .background(Theme.background)
         .overlay(alignment: .topTrailing) { ToastStack() }
         .tint(accent)
+        .buttonStyle(SecondaryButtonStyle())
+        .preferredColorScheme(.dark)
+        .toolbarBackground(Theme.surface, for: .windowToolbar)
+        .toolbarBackground(.visible, for: .windowToolbar)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Picker("Mode", selection: $model.tab) {

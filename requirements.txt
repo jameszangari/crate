@@ -1,0 +1,5 @@
+essentia==2.1b6.dev1389
+mutagen==1.48.1
+numpy==2.4.6
+onnxruntime==1.32.0
+yt-dlp[default]==2026.11.23

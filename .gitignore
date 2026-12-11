@@ -1,0 +1,8 @@
+/.venv/
+/build/
+__pycache__/
+*.pyc
+.DS_Store
+/Crate
+/Crate.app/Contents/Resources/tools/deno
+/*.app

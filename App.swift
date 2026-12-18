@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 // The same palette as Bounce: graphite neutrals, hairline borders and macOS blue.
 let accent = Color(red: 10 / 255, green: 132 / 255, blue: 1)
@@ -43,7 +44,7 @@ struct SecondaryButtonStyle: ButtonStyle {
 extension View {
     /// Small uppercase heading over a section, as in Bounce's sidebars.
     func sectionTitle() -> some View {
-        font(.system(size: 11, weight: .semibold)).tracking(0.55).textCase(.uppercase).foregroundStyle(Theme.secondaryText)
+        font(.system(size: 11, weight: .semibold)).spaced(0.55).textCase(.uppercase).foregroundStyle(Theme.secondaryText)
     }
 }
 let support = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Crate")
@@ -172,19 +173,19 @@ struct ToastView: View {
 
     private var symbol: String {
         switch toast.style {
-        case .info: "info.circle.fill"
-        case .success: "checkmark.circle.fill"
-        case .warning: "exclamationmark.triangle.fill"
-        case .error: "xmark.octagon.fill"
+        case .info: return "info.circle.fill"
+        case .success: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .error: return "xmark.octagon.fill"
         }
     }
 
     private var color: Color {
         switch toast.style {
-        case .info: accent
-        case .success: .green
-        case .warning: .orange
-        case .error: .red
+        case .info: return accent
+        case .success: return .green
+        case .warning: return .orange
+        case .error: return .red
         }
     }
 }
@@ -284,15 +285,135 @@ final class Engine {
     func terminate() { process.terminate() }
 }
 
+// MARK: - Vocal remover
+
+/// “about 40 seconds left” from how far a step has come since it started; nil until there's enough to go on.
+func timeLeft(_ fraction: Double?, since start: Date) -> String? {
+    guard let fraction, fraction > 0.04, fraction < 1 else { return nil }
+    let seconds = Date().timeIntervalSince(start) * (1 - fraction) / fraction
+    if seconds < 10 { return "a few seconds left" }
+    if seconds < 90 { return "about \(Int((seconds / 5).rounded()) * 5) seconds left" }
+    return "about \(Int((seconds / 60).rounded())) minutes left"
+}
+
+/// The UVR model Crate makes acapellas with: Crate's own copy, or the one an installed Ultimate Vocal Remover has.
+final class VocalRemover: ObservableObject {
+    enum State: Equatable { case missing, downloading(Double), ready }
+    static let shared = VocalRemover()
+    static let bytes: Int64 = 66_759_214
+    static let modelName = "UVR-MDX-NET-Inst_HQ_3.onnx"
+    @Published private(set) var state: State = .missing
+    @Published var showPrompt = false
+    private(set) var started = Date()
+    private var engine: Engine?
+
+    init() { refresh() }
+
+    var ready: Bool { state == .ready }
+    var downloading: Bool { if case .downloading = state { return true } else { return false } }
+
+    static var candidates: [URL] {
+        let uvr = "Ultimate Vocal Remover.app/Contents/Resources/models/MDX_Net_Models/" + modelName
+        return [support.appendingPathComponent("models/" + modelName), URL(fileURLWithPath: "/Applications/" + uvr), FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications/" + uvr)]
+    }
+
+    func refresh() {
+        guard !downloading else { return }
+        let found = Self.candidates.contains { ((try? FileManager.default.attributesOfItem(atPath: $0.path))?[.size] as? NSNumber)?.int64Value == Self.bytes }
+        state = found ? .ready : .missing
+    }
+
+    /// On first open only: offers the download if no model is on this Mac, and never again after either answer.
+    func offerOnFirstOpen() {
+        refresh()
+        if state == .missing && !UserDefaults.standard.bool(forKey: "vocalRemoverOffered") { showPrompt = true }
+    }
+
+    func notNow() {
+        UserDefaults.standard.set(true, forKey: "vocalRemoverOffered")
+        showPrompt = false
+    }
+
+    func download() {
+        UserDefaults.standard.set(true, forKey: "vocalRemoverOffered")
+        guard state == .missing, let session = try? Engine.newSession() else { return }
+        state = .downloading(0)
+        started = Date()
+        var failure: String?
+        do {
+            engine = try Engine("get-model", arguments: [], session: session, onEvent: { [weak self] event in
+                switch event["event"] as? String {
+                case "model_progress":
+                    let total = max(1, event["total"] as? Double ?? 1)
+                    self?.state = .downloading((event["completed"] as? Double ?? 0) / total)
+                case "error": failure = event["message"] as? String
+                default: break
+                }
+            }, onExit: { [weak self] status, _ in
+                guard let self else { return }
+                self.engine = nil
+                self.state = .missing
+                self.refresh()
+                if self.ready {
+                    self.showPrompt = false
+                    toast(.success, "Acapellas are ready", "Tick “Also make an acapella” and download a song.")
+                } else if status != 2 {
+                    toast(.error, "Couldn’t get the vocal remover", failure ?? "Check your internet connection and try again.")
+                }
+            })
+        } catch {
+            state = .missing
+            toast(.error, "Couldn’t get the vocal remover", error.localizedDescription)
+        }
+    }
+
+    func cancel() { engine?.cancel() }
+
+    /// “30 of 67 MB” for a download in progress.
+    var progressText: String {
+        guard case .downloading(let fraction) = state else { return "" }
+        let total = Double(Self.bytes) / 1_000_000
+        return "\(Int(fraction * total)) of \(Int(total)) MB" + (timeLeft(fraction, since: started).map { " · " + $0 } ?? "")
+    }
+}
+
+/// Songs waiting for a name: a number on the Dock icon, and a notification when Crate isn't the app in front.
+enum Attention {
+    static func badge(_ count: Int) { NSApp.dockTile.badgeLabel = count > 0 ? "\(count)" : nil }
+
+    static func notify(_ title: String, _ body: String) {
+        guard !NSApp.isActive else { return }
+        let center = UNUserNotificationCenter.current()
+        center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+            guard granted else { return }
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            content.sound = .default
+            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
+        }
+    }
+}
+
 // MARK: - Downloads
 
 struct SavedFile: Identifiable {
     let id = UUID()
-    let url: URL
-    let key: String?
-    let bpm: Double?
-    let warnings: [String]
+    var url: URL
+    var vocals: URL?
+    /// The MP4 kept alongside the MP3 when the format is Both.
+    var video: URL?
+    var key: String?
+    var bpm: Double?
+    var warnings: [String]
     let catalog: [String: Any]?
+    var artist = ""
+    var song = ""
+    /// Moved into its song folder; false while it waits for a name or when song folders are off.
+    var filed = false
+    var needsName = false
+    var keyUnsure = false
+    var bpmUnsure = false
 }
 
 /// A seal showing whether a song's key/BPM matched its catalog listing; hidden for beats and unmatched songs.
@@ -304,10 +425,11 @@ struct CatalogBadge: View {
             let key = catalog["key"] as? String ?? "?"
             let bpm = formatBPM(catalog["bpm"] as? Double)
             let verified = status == "verified"
-            Label(verified ? "Verified" : status == "tempo verified" ? "BPM verified" : "Check", systemImage: verified ? "checkmark.seal.fill" : status == "tempo verified" ? "checkmark.seal" : "exclamationmark.bubble")
+            let version = status == "other version"
+            Label(version ? "Catalog: \(bpm) BPM" : verified ? "Verified" : status == "tempo verified" ? "BPM verified" : "Check", systemImage: version ? "info.circle" : verified ? "checkmark.seal.fill" : status == "tempo verified" ? "checkmark.seal" : "exclamationmark.bubble")
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(verified ? Color.green : status == "tempo verified" ? Color.secondary : Color.orange)
-                .help("Catalog listing for \(match): \(key) · \(bpm) BPM.\n" + (verified ? "Matches this scan." : status == "tempo verified" ? "Tempo matches. The catalog key is a separate automatic estimate and often mislabels minor songs as major, so the scan's key is kept." : "Tempo disagrees; check by ear. The scan's values are kept."))
+                .foregroundStyle(verified ? Color.green : status == "tempo verified" || version ? Color.secondary : Color.orange)
+                .help("Catalog listing for \(match): \(key) · \(bpm) BPM.\n" + (version ? "This file runs at a different speed. Crate uses the tempo measured from the file itself." : verified ? "Matches this scan." : status == "tempo verified" ? "Tempo matches. The catalog key is a separate automatic estimate and often mislabels minor songs as major, so the scan's key is kept." : "Tempo disagrees; check by ear. The scan's values are kept."))
         }
     }
 }
@@ -333,7 +455,16 @@ final class DownloadJob: ObservableObject, Identifiable {
     @Published var error: String?
     @Published var notice: String?
     @Published var count = 1
+    /// Which of the steps is running: 0 download, 1 key and tempo, 2 acapella, 3 song folder.
+    @Published var step = 0
+    @Published var saving: UUID?
+    var stepStarted = Date()
     var engine: Engine?
+    // The choices in force when the link was added, so changing them later doesn't relabel a running job.
+    var acapella = false
+    var folder = false
+    var askWhenUnsure = false
+    var root = ""
 
     init(link: String, format: String) {
         self.link = link
@@ -346,7 +477,11 @@ final class DownloadJob: ObservableObject, Identifiable {
 
 final class DownloadStore: ObservableObject {
     @Published var jobs: [DownloadJob] = []
-    @Published var link = ""
+    @Published var link = "" {
+        didSet { if link.isEmpty { prefilledTitle = nil } }
+    }
+    /// The song Recommend filled in, shown above the link until it's downloaded or cleared.
+    @Published var prefilledTitle: String?
     @Published var format = UserDefaults.standard.string(forKey: "downloadFormat") ?? "mp3" {
         didSet { UserDefaults.standard.set(format, forKey: "downloadFormat") }
     }
@@ -356,7 +491,20 @@ final class DownloadStore: ObservableObject {
     @Published var cookiesBrowser = UserDefaults.standard.string(forKey: "cookiesBrowser") ?? "" {
         didSet { UserDefaults.standard.set(cookiesBrowser, forKey: "cookiesBrowser") }
     }
+    @Published var makeAcapella = UserDefaults.standard.object(forKey: "makeAcapella") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(makeAcapella, forKey: "makeAcapella") }
+    }
+    @Published var songFolders = UserDefaults.standard.object(forKey: "songFolders") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(songFolders, forKey: "songFolders") }
+    }
+    /// Off: stop only when the artist is unknown. On: also stop when the key or tempo is a guess.
+    @Published var askWhenUnsure = UserDefaults.standard.bool(forKey: "askWhenUnsure") {
+        didSet { UserDefaults.standard.set(askWhenUnsure, forKey: "askWhenUnsure") }
+    }
     let simultaneous = 2
+    private var filers: [UUID: Engine] = [:]
+
+    var waitingForName: Int { jobs.reduce(0) { $0 + $1.files.filter(\.needsName).count } }
 
     var running: Bool { jobs.contains { $0.state == .running } }
 
@@ -368,14 +516,30 @@ final class DownloadStore: ObservableObject {
         }
     }
 
-    var pendingLinks: [String] { Self.links(in: link) }
+    /// A YouTube search from Recommend (“ytsearch1:artist song”) is one link, spaces and all.
+    var pendingLinks: [String] {
+        let text = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.hasPrefix("ytsearch") ? [text] : Self.links(in: text)
+    }
 
     func submit() {
         let found = pendingLinks
         guard !found.isEmpty else { NSSound.beep(); return }
-        for item in found { jobs.insert(DownloadJob(link: item, format: format), at: 0) }
+        for item in found {
+            let job = prepared(DownloadJob(link: item, format: format))
+            if let prefilledTitle, found.count == 1 { job.title = prefilledTitle }
+            jobs.insert(job, at: 0)
+        }
         link = ""
         pump()
+    }
+
+    private func prepared(_ job: DownloadJob) -> DownloadJob {
+        job.acapella = makeAcapella && VocalRemover.shared.ready
+        job.folder = songFolders
+        job.askWhenUnsure = askWhenUnsure
+        job.root = destination
+        return job
     }
 
     func pump() {
@@ -392,15 +556,19 @@ final class DownloadStore: ObservableObject {
         job.fraction = nil
         job.error = nil
         job.files = []
+        job.step = 0
+        job.stepStarted = Date()
         do {
             let session = try Engine.newSession()
-            var request: [String: Any] = ["url": job.link, "format": job.format, "output_directory": destination, "tempo_minimum": tempoMinimum, "verify": verifyCatalog]
+            var request: [String: Any] = ["url": job.link, "format": job.format, "output_directory": job.root, "tempo_minimum": tempoMinimum, "verify": verifyCatalog, "acapella": job.acapella, "ask": job.askWhenUnsure ? "unsure" : "artist"]
+            if job.folder { request["song_folder"] = job.root }
             if !cookiesBrowser.isEmpty { request["cookies_browser"] = cookiesBrowser }
             let requestURL = session.appendingPathComponent("request.json")
             try JSONSerialization.data(withJSONObject: request, options: [.prettyPrinted]).write(to: requestURL, options: .atomic)
-            job.engine = try Engine("download", arguments: ["--request", requestURL.path], session: session, onEvent: { [weak job] event in
+            job.engine = try Engine("download", arguments: ["--request", requestURL.path], session: session, onEvent: { [weak self, weak job] event in
                 guard let job else { return }
                 Self.handle(event, for: job)
+                if event["event"] as? String == "downloaded" { self?.needsAttention(job) }
             }, onExit: { [weak self, weak job] status, log in
                 guard let self, let job else { return }
                 job.engine = nil
@@ -433,12 +601,26 @@ final class DownloadStore: ObservableObject {
         case "download_progress":
             job.phase = event["phase"] as? String ?? job.phase
             job.fraction = event["fraction"] as? Double
+            let step = event["step"] as? String
+            let index = step == "acapella" ? 2 : step == "folder" ? 3 : job.phase.hasPrefix("Detecting key") || job.phase.hasPrefix("Checking the catalog") ? 1 : 0
+            if index != job.step || job.phase.hasPrefix("Waiting") {
+                job.step = index
+                job.stepStarted = Date()
+            }
             var parts: [String] = []
             if let speed = event["speed"] as? Double { parts.append(ByteCountFormatter.string(fromByteCount: Int64(speed), countStyle: .file) + "/s") }
             if let eta = event["eta"] as? Int, eta > 0 { parts.append(eta >= 60 ? "\(eta / 60)m \(eta % 60)s left" : "\(eta)s left") }
             job.detail = parts.joined(separator: " · ")
         case "downloaded":
-            let file = SavedFile(url: URL(fileURLWithPath: event["path"] as? String ?? ""), key: event["key"] as? String, bpm: event["bpm"] as? Double, warnings: event["warnings"] as? [String] ?? [], catalog: event["catalog"] as? [String: Any])
+            var file = SavedFile(url: URL(fileURLWithPath: event["path"] as? String ?? ""), key: event["key"] as? String, bpm: event["bpm"] as? Double, warnings: event["warnings"] as? [String] ?? [], catalog: event["catalog"] as? [String: Any])
+            file.vocals = (event["vocals"] as? String).map { URL(fileURLWithPath: $0) }
+            file.video = (event["video"] as? String).map { URL(fileURLWithPath: $0) }
+            file.artist = event["artist"] as? String ?? ""
+            file.song = event["song"] as? String ?? ""
+            file.filed = event["filed"] as? Bool ?? false
+            file.needsName = event["needs_name"] as? Bool ?? false
+            file.keyUnsure = event["key_unsure"] as? Bool ?? false
+            file.bpmUnsure = event["bpm_unsure"] as? Bool ?? false
             job.files.append(file)
             job.phase = "Saved"
             job.detail = ""
@@ -453,6 +635,59 @@ final class DownloadStore: ObservableObject {
             job.phase = "Failed"
             job.error = event["message"] as? String ?? "Unknown error"
         default: break
+        }
+    }
+
+    private func needsAttention(_ job: DownloadJob) {
+        Attention.badge(waitingForName)
+        if let file = job.files.last, file.needsName {
+            let name = file.song.isEmpty ? job.title : file.song
+            Attention.notify(file.artist.isEmpty ? "Who’s the artist?" : "Check the details", "Crate needs your answer for “\(name)” before it makes the song folder.")
+        }
+    }
+
+    /// Moves a song and its acapella into their song folder with the name given, or renames them after a correction.
+    func fileSong(_ job: DownloadJob, _ fileID: UUID, artist: String, song: String, key: String?, bpm: String?) {
+        guard let index = job.files.firstIndex(where: { $0.id == fileID }), let session = try? Engine.newSession() else { return }
+        let file = job.files[index]
+        var files: [[String: Any]] = [["path": file.url.path]]
+        if let video = file.video { files.append(["path": video.path]) }
+        if let vocals = file.vocals { files.append(["path": vocals.path, "vocals": true]) }
+        var request: [String: Any] = ["files": files, "artist": artist, "title": song, "root": job.root]
+        if let key = key ?? file.key, !key.isEmpty { request["key"] = key }
+        if let bpm = bpm ?? file.bpm.map(formatBPM), !bpm.isEmpty { request["bpm"] = bpm }
+        do {
+            let requestURL = session.appendingPathComponent("request.json")
+            try JSONSerialization.data(withJSONObject: request).write(to: requestURL, options: .atomic)
+            job.saving = fileID
+            let id = UUID()
+            filers[id] = try Engine("file-song", arguments: ["--request", requestURL.path], session: session, onEvent: { [weak self, weak job] event in
+                guard let self, let job, let index = job.files.firstIndex(where: { $0.id == fileID }) else { return }
+                switch event["event"] as? String {
+                case "filed":
+                    job.files[index].url = URL(fileURLWithPath: event["path"] as? String ?? "")
+                    job.files[index].vocals = (event["vocals"] as? String).map { URL(fileURLWithPath: $0) }
+                    job.files[index].video = (event["video"] as? String).map { URL(fileURLWithPath: $0) }
+                    job.files[index].artist = event["artist"] as? String ?? artist
+                    job.files[index].song = event["song"] as? String ?? song
+                    job.files[index].key = event["key"] as? String
+                    job.files[index].bpm = event["bpm"] as? Double
+                    job.files[index].filed = true
+                    job.files[index].needsName = false
+                    job.files[index].keyUnsure = false
+                    job.files[index].bpmUnsure = false
+                    job.files[index].warnings = []
+                    Attention.badge(self.waitingForName)
+                case "error": toast(.error, "Couldn’t save that", event["message"] as? String ?? "Unknown error")
+                default: break
+                }
+            }, onExit: { [weak self, weak job] _, _ in
+                job?.saving = nil
+                self?.filers[id] = nil
+            })
+        } catch {
+            job.saving = nil
+            toast(.error, "Couldn’t save that", error.localizedDescription)
         }
     }
 
@@ -477,17 +712,21 @@ final class DownloadStore: ObservableObject {
     func remove(_ job: DownloadJob) {
         guard job.finished else { return }
         jobs.removeAll { $0.id == job.id }
+        Attention.badge(waitingForName)
     }
 
-    /// Queues a link from elsewhere in the app, such as a YouTube search for an acapella, as MP3.
-    func enqueue(_ link: String, title: String) {
-        let job = DownloadJob(link: link, format: "mp3")
-        job.title = title
-        jobs.insert(job, at: 0)
-        pump()
+    /// Fills in a song from Recommend, with the acapella and song folder ticked; the producer presses Download.
+    func prefill(_ link: String, title: String) {
+        self.link = link
+        prefilledTitle = title
+        if VocalRemover.shared.ready { makeAcapella = true }
+        songFolders = true
     }
 
-    func clearFinished() { jobs.removeAll { $0.finished } }
+    func clearFinished() {
+        jobs.removeAll { $0.finished && !$0.files.contains(where: \.needsName) }
+        Attention.badge(waitingForName)
+    }
 
     func stopAll() {
         for job in jobs where !job.finished { cancel(job) }
@@ -499,7 +738,7 @@ final class DownloadStore: ObservableObject {
         panel.canChooseFiles = false
         panel.canCreateDirectories = true
         panel.prompt = "Save Here"
-        panel.message = "Downloads are saved here, already named with their BPM and key."
+        panel.message = "Songs are saved here, named with their key and BPM."
         panel.directoryURL = URL(fileURLWithPath: destination)
         if panel.runModal() == .OK, let url = panel.url { destination = url.path }
     }
@@ -528,6 +767,8 @@ final class OrganizeStore: ObservableObject {
     @Published var search = ""
     @Published var reportFolder: URL?
     @Published var lastManifest: String?
+    /// Songs ticked “Make one” in the Acapella column.
+    @Published var acapellaIDs: Set<String> = []
     private var planURL: URL?
 
     var busy: Bool { engine != nil }
@@ -569,6 +810,10 @@ final class OrganizeStore: ObservableObject {
     var reviewCount: Int { records.filter { !($0["warnings"] as? [String] ?? []).isEmpty }.count }
     var groupCount: Int { Set(records.compactMap { $0["group_id"] as? String }).count }
     var canApply: Bool { !busy && plan != nil && !readyIndices.isEmpty }
+    var acapellaCandidates: [String] { records.filter { $0["acapella"] as? String == "can" }.compactMap { $0["id"] as? String } }
+    var acapellaHaveCount: Int { records.filter { $0["acapella"] as? String == "has" && $0["track_variant"] as? Bool != true }.count }
+
+    func tickAllMissing() { acapellaIDs.formUnion(acapellaCandidates) }
 
     func accept(_ urls: [URL]) {
         guard !busy else {
@@ -607,6 +852,7 @@ final class OrganizeStore: ObservableObject {
         paths = []
         records = []
         plan = nil
+        acapellaIDs = []
         needsNameOnly = false
         search = ""
         status = "Your originals stay untouched until you apply."
@@ -675,6 +921,7 @@ final class OrganizeStore: ObservableObject {
         request["skip_uncertain"] = skipUncertain
         request["output_directory"] = outputDirectory.map { $0 as Any } ?? NSNull()
         request["backup_directory"] = backupDirectory
+        request["acapella_ids"] = Array(acapellaIDs.intersection(acapellaCandidates))
         currentPlan["request"] = request
         currentPlan["records"] = records
         do {
@@ -735,9 +982,14 @@ final class OrganizeStore: ObservableObject {
             let skipped = Set(event["skipped"] as? [String] ?? [])
             records = records.filter { skipped.contains($0["id"] as? String ?? "") }
             if records.isEmpty { plan = nil } else { plan?["records"] = records }
-            status = "Done: \(count) organized, \(skipped.count) left untouched. Backup verified; audio unchanged."
+            let made = event["acapellas"] as? Int ?? 0
+            let acapellaErrors = event["acapella_errors"] as? [String] ?? []
+            let madeText = made > 0 ? " Made \(made) \(made == 1 ? "acapella" : "acapellas")." : ""
+            acapellaIDs = []
+            status = "Done: \(count) organized, \(skipped.count) left untouched.\(madeText) Backup verified; audio unchanged."
             progress = 1
-            toast(.success, "Organized \(count) \(count == 1 ? "file" : "files")", skipped.isEmpty ? "Backup verified; audio unchanged." : "\(skipped.count) left untouched for review. Backup verified; audio unchanged.")
+            toast(.success, "Organized \(count) \(count == 1 ? "file" : "files")", (skipped.isEmpty ? "Backup verified; audio unchanged." : "\(skipped.count) left untouched for review. Backup verified; audio unchanged.") + madeText)
+            if !acapellaErrors.isEmpty { toast(.warning, "Some acapellas weren’t made", acapellaErrors.joined(separator: "\n")) }
         case "undone":
             lastManifest = nil
             plan = nil
@@ -766,7 +1018,7 @@ final class OrganizeStore: ObservableObject {
         guard let manifest = lastManifest, !busy else { return }
         let confirmation = NSAlert()
         confirmation.messageText = "Undo the last run?"
-        confirmation.informativeText = "This restores the original filenames, original metadata, and Ableton sidecars. If any output has changed since the run, undo stops to protect your work. The backup is kept."
+        confirmation.informativeText = "This restores the original filenames, original metadata, and Ableton sidecars, and deletes any acapellas the run made. If any output has changed since the run, undo stops to protect your work. The backup is kept."
         confirmation.addButton(withTitle: "Undo Last Run")
         confirmation.addButton(withTitle: "Keep Changes")
         guard confirmation.runModal() == .alertFirstButtonReturn, let session = try? Engine.newSession() else { return }
@@ -852,7 +1104,7 @@ final class OrganizeStore: ObservableObject {
     }
 }
 
-// MARK: - Match
+// MARK: - Keys
 
 let pitchNames = ["C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B"]
 
@@ -861,13 +1113,19 @@ func normalizeKey(_ raw: String) -> String? {
     let value = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "♯", with: "#").replacingOccurrences(of: "♭", with: "b")
         .replacingOccurrences(of: #"(?i)^([a-g])[ _-]?sharp"#, with: "$1#", options: .regularExpression)
         .replacingOccurrences(of: #"(?i)^([a-g])[ _-]?flat"#, with: "$1b", options: .regularExpression)
-    if let match = try? Regex(#"(1[0-2]|[1-9])([AB])"#).ignoresCase().wholeMatch(in: value), let number = Int(match[1].substring ?? "") {
-        return match[2].substring?.uppercased() == "A" ? minorKeys[number - 1] : majorKeys[number - 1]
+    /// The pattern's groups if it matches the whole value, ignoring case.
+    func groups(_ pattern: String) -> [String]? {
+        let range = NSRange(value.startIndex..., in: value)
+        guard let match = try? NSRegularExpression(pattern: "^(?:\(pattern))$", options: .caseInsensitive).firstMatch(in: value, range: range) else { return nil }
+        return (0..<match.numberOfRanges).map { Range(match.range(at: $0), in: value).map { String(value[$0]) } ?? "" }
     }
-    guard let match = try? Regex(#"([a-g])([#b]?)\s*(minor|min|major|maj|m)?"#).ignoresCase().wholeMatch(in: value) else { return nil }
-    var note = (match[1].substring ?? "").uppercased() + (match[2].substring ?? "").lowercased()
+    if let match = groups(#"(1[0-2]|[1-9])([AB])"#), let number = Int(match[1]) {
+        return match[2].uppercased() == "A" ? minorKeys[number - 1] : majorKeys[number - 1]
+    }
+    guard let match = groups(#"([a-g])([#b]?)\s*(minor|min|major|maj|m)?"#) else { return nil }
+    var note = match[1].uppercased() + match[2].lowercased()
     note = ["Db": "C#", "D#": "Eb", "Gb": "F#", "G#": "Ab", "A#": "Bb", "Cb": "B", "E#": "F"][note] ?? note
-    return note + (["minor", "min", "m"].contains((match[3].substring ?? "").lowercased()) ? "m" : "")
+    return note + (["minor", "min", "m"].contains(match[3].lowercased()) ? "m" : "")
 }
 
 func pitch(_ key: String?) -> (pitch: Int, minor: Bool)? {
@@ -875,533 +1133,23 @@ func pitch(_ key: String?) -> (pitch: Int, minor: Bool)? {
     return (index, key.hasSuffix("m"))
 }
 
-/// What counts as a match: the beat's key (or its relative major/minor) and tempo, optionally loosened.
-struct MatchRules: Equatable {
-    /// How far, in percent, the acapella may be sped up or slowed down.
-    var tempoPercent = 6
-    /// Whether a vocal at half or double the beat's tempo counts.
-    var halfDouble = true
-    /// Whether keys a fifth away (Camelot neighbors), which share all but one note, count.
-    var neighbors = false
-    /// How many semitones the acapella may be transposed into the beat's key.
-    var maxShift = 0
-
-    /// Every compatible reading, used to show how far off a song that doesn't match is.
-    static let loosest = MatchRules(tempoPercent: 100, halfDouble: true, neighbors: true, maxShift: 6)
-}
-
-/// How a song's acapella sits on the beat: the tempo change and transposition it needs, and a 0–100 score.
-struct Fit {
-    /// Tempo change for the acapella, e.g. 0.03 to speed it up 3%.
-    var stretch = 0.0
-    /// 2 when the vocal runs at half the beat's tempo, 0.5 at double.
-    var multiple = 1.0
-    /// Semitones to transpose the acapella.
-    var shift = 0
-    var relation: String?
-    var score = 100
-
-    var tempoText: String {
-        let change = abs(stretch) < 0.005 ? "On tempo" : String(format: "%+.1f%%", stretch * 100)
-        return change + (multiple == 2 ? " · half-time" : multiple == 0.5 ? " · double-time" : "")
-    }
-
-    var keyText: String? {
-        guard let relation else { return nil }
-        return shift == 0 ? relation : "\(shift > 0 ? "+" : "−")\(abs(shift)) st → \(relation.lowercased())"
-    }
-
-    /// The best way the song fits within the rules, or nil when it doesn't, or lacks the catalog key or tempo to tell.
-    init?(key: String?, bpm: Double?, beatKey: String?, beatBPM: Double?, rules: MatchRules) {
-        if let beatBPM {
-            guard let bpm, bpm > 0 else { return nil }
-            (stretch, multiple) = (rules.halfDouble ? [0.5, 1, 2] : [1]).map { (beatBPM / (bpm * $0) - 1, $0) }.min { abs($0.0) < abs($1.0) }!
-            guard abs(stretch) <= Double(rules.tempoPercent) / 100 + 0.0001 else { return nil }
-        }
-        var keyPenalty = 0.0
-        if let beat = pitch(beatKey) {
-            guard let song = pitch(key) else { return nil }
-            // Same key or its relative major/minor share every note; a Camelot neighbor (a fifth away) shares all but one.
-            let target = song.minor == beat.minor ? beat.pitch : (beat.pitch + (beat.minor ? 3 : 9)) % 12
-            var nearest = ((target - song.pitch) % 12 + 12) % 12
-            if nearest > 6 { nearest -= 12 }
-            let neighbor = rules.neighbors && song.minor == beat.minor && [5, 7].contains(((beat.pitch - song.pitch) % 12 + 12) % 12)
-            let shiftPenalty = abs(nearest) <= rules.maxShift ? 12 * Double(abs(nearest)) : nil
-            if neighbor && (shiftPenalty ?? .infinity) > 15 {
-                relation = "Camelot neighbor"
-                keyPenalty = 15
-            } else if let shiftPenalty {
-                shift = nearest
-                relation = song.minor == beat.minor ? "Same key" : "Relative key"
-                keyPenalty = shiftPenalty
-            } else {
-                return nil
-            }
-        }
-        score = max(0, Int((100 - abs(stretch) * 400 - keyPenalty).rounded()))
-    }
-}
-
-struct SpotifySong: Identifiable {
-    let id: String
-    let name: String
-    let artists: [String]
-    let image: URL?
-    let sources: [String]
-    let key: String?
-    let bpm: Double?
-    let instrumentalness: Double?
-    let energy: Double?
-    /// How happy or bright the song sounds, 0–1.
-    let valence: Double?
-    /// How much of the vocal is spoken or rapped rather than sung, 0–1.
-    let speechiness: Double?
-    /// Whether Find Matches has asked the catalog for this song's key and tempo, found or not.
-    let lookedUp: Bool
-
-    init?(_ entry: [String: Any]) {
-        guard let id = entry["id"] as? String else { return nil }
-        self.id = id
-        name = entry["name"] as? String ?? "Unknown song"
-        artists = entry["artists"] as? [String] ?? []
-        image = (entry["image"] as? String).flatMap(URL.init(string:))
-        sources = entry["sources"] as? [String] ?? []
-        key = entry["key"] as? String
-        bpm = entry["bpm"] as? Double
-        instrumentalness = entry["instrumentalness"] as? Double
-        energy = entry["energy"] as? Double
-        valence = entry["valence"] as? Double
-        speechiness = entry["speechiness"] as? Double
-        lookedUp = entry["looked_up"] as? Bool ?? false
-    }
-
-    var artist: String { artists.joined(separator: ", ") }
-    var url: URL { URL(string: "https://open.spotify.com/track/\(id)")! }
-    var likelyInstrumental: Bool { (instrumentalness ?? 0) > 0.5 }
-
-    /// A YouTube search for the acapella, without version noise such as “- 2011 Remaster” or “(feat. …)”.
-    var acapellaQuery: String {
-        let title = name.replacingOccurrences(of: #"\s*[(\[][^)\]]*[)\]]|\s+-\s+.*$"#, with: "", options: .regularExpression)
-        return "\(artists.first ?? "") \(title) acapella"
-    }
-}
-
-/// Ways to narrow the key and tempo matches, from the catalog's audio features. Unknown values never hide a song.
-struct MatchFilters: Equatable {
-    enum Vocals: String, CaseIterable { case vocals = "Has vocals", rap = "Mostly rap", sung = "Mostly sung", any = "Any, incl. instrumentals" }
-    enum Level: String, CaseIterable { case any = "Any", low = "Low", medium = "Medium", high = "High" }
-    enum Mood: String, CaseIterable { case any = "Any", dark = "Dark", bright = "Bright" }
-
-    var vocals = Vocals.vocals
-    var energy = Level.any
-    var mood = Mood.any
-    var source: String?
-
-    var active: Bool { self != MatchFilters() }
-
-    func allows(_ song: SpotifySong) -> Bool {
-        let instrumental = (song.instrumentalness ?? 0) > 0.5
-        switch vocals {
-        case .vocals: if instrumental { return false }
-        // Spotify-style speechiness runs about 0.05 for sung pop and 0.15–0.4 for rap.
-        case .rap: if instrumental || (song.speechiness.map { $0 < 0.12 } ?? false) { return false }
-        case .sung: if instrumental || (song.speechiness.map { $0 >= 0.12 } ?? false) { return false }
-        case .any: break
-        }
-        if let energy = song.energy {
-            switch self.energy {
-            case .low: if energy >= 0.4 { return false }
-            case .medium: if energy < 0.4 || energy > 0.7 { return false }
-            case .high: if energy <= 0.7 { return false }
-            case .any: break
-            }
-        }
-        if let valence = song.valence {
-            switch mood {
-            case .dark: if valence >= 0.4 { return false }
-            case .bright: if valence <= 0.6 { return false }
-            case .any: break
-            }
-        }
-        if let source, !song.sources.contains(source) { return false }
-        return true
-    }
-}
-
-final class MatchStore: ObservableObject {
-    @Published var beatTitle = UserDefaults.standard.string(forKey: "matchBeatTitle") {
-        didSet { UserDefaults.standard.set(beatTitle, forKey: "matchBeatTitle") }
-    }
-    @Published var beatKey = UserDefaults.standard.string(forKey: "matchBeatKey") {
-        didSet { UserDefaults.standard.set(beatKey, forKey: "matchBeatKey") }
-    }
-    @Published var beatBPM = UserDefaults.standard.object(forKey: "matchBeatBPM") as? Double {
-        didSet { UserDefaults.standard.set(beatBPM, forKey: "matchBeatBPM") }
-    }
-    @Published var beatWarnings: [String] = []
-    /// The file name of the beat being analyzed, shown in the beat card until it finishes.
-    @Published var analyzingBeat: String?
-    /// What counts as a key and tempo match.
-    @Published var rules = MatchRules(
-        tempoPercent: UserDefaults.standard.object(forKey: "matchTempoPercent") as? Int ?? 6,
-        halfDouble: UserDefaults.standard.object(forKey: "matchHalfDouble") as? Bool ?? true,
-        neighbors: UserDefaults.standard.bool(forKey: "matchNeighbors"),
-        maxShift: UserDefaults.standard.object(forKey: "matchShift") as? Int ?? 0
-    ) {
-        didSet {
-            UserDefaults.standard.set(rules.tempoPercent, forKey: "matchTempoPercent")
-            UserDefaults.standard.set(rules.halfDouble, forKey: "matchHalfDouble")
-            UserDefaults.standard.set(rules.neighbors, forKey: "matchNeighbors")
-            UserDefaults.standard.set(rules.maxShift, forKey: "matchShift")
-        }
-    }
-    /// Narrow the matches by vocal style, energy, mood, and source; these never widen what counts as a match.
-    @Published var filters = MatchFilters()
-    /// Added songs, albums, and playlists, newest first, as the backend returned them. Switched-on sources stack into the library.
-    @Published var sources: [[String: Any]] = [] {
-        didSet { rebuildLibrary() }
-    }
-    /// Every song in the switched-on sources, each listed once with all the sources it appears in.
-    @Published private(set) var library: [SpotifySong] = []
-    /// Spotify IDs in the switched-on sources that Find Matches hasn't looked up yet.
-    @Published private(set) var pending: [String] = []
-    @Published var link = ""
-    @Published var search = ""
-    @Published var showMisfits = false
-    @Published var operation: String?
-    @Published var status = ""
-    @Published var progress: Double?
-    /// Links to read and Discover searches waiting their turn, so another can be added while one is still running.
-    @Published private(set) var queue: [(operation: String, request: [String: Any], refreshing: Bool)] = []
-    /// Genres whose popular playlists Discover starts from.
-    @Published var genres = Set(UserDefaults.standard.stringArray(forKey: "matchGenres") ?? ["Hip-Hop", "R&B", "Pop"]) {
-        didSet { UserDefaults.standard.set(Array(genres), forKey: "matchGenres") }
-    }
-    static let allGenres = ["Hip-Hop", "R&B", "Pop", "Latin", "Dance", "Rock", "Country"]
-    private var engine: Engine?
-
-    var busy: Bool { operation != nil }
-    var adding: Bool { operation == "spotify-lookup" || queue.contains { $0.operation == "spotify-lookup" } }
-    var discovering: Bool { operation == "spotify-discover" || queue.contains { $0.operation == "spotify-discover" } }
-    var hasBeat: Bool { beatKey != nil || beatBPM != nil }
-    var lookedUp: [SpotifySong] { library.filter(\.lookedUp) }
-    var missingCount: Int { library.filter { $0.lookedUp && $0.key == nil }.count }
-    var enabledCount: Int { sources.filter(Self.enabled).count }
-
-    private static let sourcesURL = support.appendingPathComponent("match-sources.json")
-
-    init() {
-        let read = { (url: URL) in (try? Data(contentsOf: url)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } }
-        if let saved = read(Self.sourcesURL) {
-            sources = saved["sources"] as? [[String: Any]] ?? []
-        } else if let legacy = read(support.appendingPathComponent("match-playlists.json")) {
-            // Playlists remembered before songs and albums joined them; their songs already carry key and tempo.
-            sources = (legacy["playlists"] as? [[String: Any]] ?? []).map { playlist in
-                var playlist = playlist
-                playlist["kind"] = "playlist"
-                playlist["tracks"] = (playlist["tracks"] as? [[String: Any]] ?? []).map { var track = $0; track["looked_up"] = true; return track }
-                return playlist
-            }
-            saveSources()
-        }
-    }
-
-    func fit(_ song: SpotifySong, rules: MatchRules? = nil) -> Fit? { Fit(key: song.key, bpm: song.bpm, beatKey: beatKey, beatBPM: beatBPM, rules: rules ?? self.rules) }
-
-    private func visible(_ song: SpotifySong) -> Bool {
-        let query = search.trimmingCharacters(in: .whitespaces)
-        return song.lookedUp && (query.isEmpty || "\(song.artist) \(song.name) \(song.sources.joined(separator: " "))".localizedCaseInsensitiveContains(query))
-    }
-
-    /// Looked-up songs in the beat's key and tempo that pass the filters, best first.
-    var matches: [(song: SpotifySong, fit: Fit)] {
-        guard hasBeat else { return [] }
-        return library.compactMap { song in
-            guard visible(song), filters.allows(song), let fit = fit(song) else { return nil }
-            return (song, fit)
-        }
-        .sorted { $0.fit.score > $1.fit.score }
-    }
-
-    /// Songs that pass the filters but aren't in the beat's key or tempo, closest first, then those the catalog lacks.
-    var misfits: [(song: SpotifySong, fit: Fit?)] {
-        guard hasBeat else { return [] }
-        return library.compactMap { song -> (song: SpotifySong, fit: Fit?)? in
-            guard visible(song), filters.allows(song), fit(song) == nil else { return nil }
-            return (song, fit(song, rules: .loosest))
-        }
-        .sorted { ($0.fit?.score ?? -1) > ($1.fit?.score ?? -1) }
-    }
-
-    /// Key and tempo matches the filters leave out.
-    var filteredOutCount: Int {
-        guard hasBeat, filters.active else { return 0 }
-        return library.filter { visible($0) && !filters.allows($0) && fit($0) != nil }.count
-    }
-
-    /// Source names for the playlist filter, from the switched-on sources.
-    var sourceNames: [String] { sources.filter(Self.enabled).compactMap { $0["name"] as? String } }
-
-    static func enabled(_ source: [String: Any]) -> Bool { source["enabled"] as? Bool ?? true }
-
-    private func rebuildLibrary() {
-        var merged: [String: [String: Any]] = [:]
-        var order: [String] = []
-        for source in sources where Self.enabled(source) {
-            for entry in source["tracks"] as? [[String: Any]] ?? [] {
-                guard let id = entry["id"] as? String else { continue }
-                if var existing = merged[id] {
-                    existing["sources"] = (existing["sources"] as? [String] ?? []) + (entry["sources"] as? [String] ?? [])
-                    merged[id] = existing
-                } else {
-                    merged[id] = entry
-                    order.append(id)
-                }
-            }
-        }
-        library = order.compactMap { merged[$0].flatMap(SpotifySong.init) }
-        // Songs looked up before mood and vocal style were kept are looked up again.
-        pending = library.filter { !$0.lookedUp || ($0.key != nil && $0.valence == nil) }.map(\.id)
-    }
-
-    private func saveSources() {
-        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
-        try? JSONSerialization.data(withJSONObject: ["sources": sources]).write(to: Self.sourcesURL, options: .atomic)
-    }
-
-    /// Switches a source in or out of the stack without removing it.
-    func toggle(_ id: String) {
-        guard let index = sources.firstIndex(where: { $0["id"] as? String == id }) else { return }
-        sources[index]["enabled"] = !Self.enabled(sources[index])
-        saveSources()
-    }
-
-    /// Switches on every source, or only the given one.
-    func solo(_ id: String?) {
-        sources = sources.map { source in
-            var source = source
-            source["enabled"] = id == nil || source["id"] as? String == id
-            return source
-        }
-        saveSources()
-    }
-
-    func remove(_ id: String) {
-        sources.removeAll { $0["id"] as? String == id }
-        saveSources()
-    }
-
-    func removeAll() {
-        sources = []
-        saveSources()
-    }
-
-    /// Queues the pasted link (or several) to be read; the field clears so the next one can be pasted straight away.
-    func add() {
-        let text = link.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { NSSound.beep(); return }
-        queue.append(("spotify-lookup", ["text": text], false))
-        link = ""
-        next()
-    }
-
-    /// Finds songs in the beat's key and tempo from popular playlists in the chosen genres and songs similar to them.
-    func discover() {
-        guard hasBeat, !genres.isEmpty else { NSSound.beep(); return }
-        queue.append(("spotify-discover", discoverRequest(Self.allGenres.filter(genres.contains)), false))
-        next()
-    }
-
-    private func discoverRequest(_ genres: [String]) -> [String: Any] {
-        var request: [String: Any] = ["genres": genres]
-        if let beatKey { request["key"] = beatKey }
-        if let beatBPM { request["bpm"] = beatBPM }
-        return request
-    }
-
-    /// Reads every source again, picking up songs added to playlists since; Discover searches run again for the current beat.
-    func refresh() {
-        let links = sources.filter { $0["kind"] as? String != "discover" }.compactMap { source in (source["id"] as? String).map { "https://open.spotify.com/\(source["kind"] as? String ?? "playlist")/\($0)" } }
-        if !links.isEmpty { queue.append(("spotify-lookup", ["text": links.joined(separator: " ")], true)) }
-        for source in sources where source["kind"] as? String == "discover" {
-            queue.append(("spotify-discover", discoverRequest(source["genres"] as? [String] ?? Self.allGenres), true))
-        }
-        next()
-    }
-
-    private func next() {
-        guard engine == nil, !queue.isEmpty else { return }
-        let (operation, request, refreshing) = queue.removeFirst()
-        let status = operation == "spotify-discover" ? "Finding songs for your beat…" : refreshing ? "Refreshing your music…" : "Reading link…"
-        run(operation, request: request, status: status) { [weak self] event in
-            guard let self, event["event"] as? String == "lookup" else { return }
-            let found = event["sources"] as? [[String: Any]] ?? []
-            // Songs already looked up keep their key and tempo, so re-adding or refreshing only leaves new songs pending.
-            var known: [String: [String: Any]] = [:]
-            for source in self.sources { for track in source["tracks"] as? [[String: Any]] ?? [] where track["looked_up"] as? Bool == true { known[track["id"] as? String ?? ""] = track } }
-            var updated = self.sources
-            for source in found.reversed() {
-                var source = source
-                source["tracks"] = (source["tracks"] as? [[String: Any]] ?? []).map { track in
-                    guard let id = track["id"] as? String, let previous = known[id] else { return track }
-                    var track = track
-                    for key in ["key", "bpm", "instrumentalness", "energy", "valence", "speechiness", "danceability", "looked_up"] { track[key] = previous[key] }
-                    return track
-                }
-                if let index = updated.firstIndex(where: { $0["id"] as? String == source["id"] as? String }) {
-                    // Refreshing keeps a source's place and whether it's switched on; adding it again moves it to the front, switched on.
-                    if refreshing { source["enabled"] = Self.enabled(updated[index]); updated[index] = source; continue }
-                    updated.remove(at: index)
-                }
-                updated.insert(source, at: 0)
-            }
-            self.sources = updated
-            self.saveSources()
-            self.status = ""
-            var problems = event["failed"] as? [String] ?? []
-            let limited = found.filter { $0["limited"] as? Bool == true }.compactMap { $0["name"] as? String }
-            if !refreshing && !limited.isEmpty {
-                problems.insert("\(limited.map { "“\($0)”" }.joined(separator: ", ")) \(limited.count == 1 ? "has" : "have") 100 or more songs, but Spotify only lets Crate read the first 100. To match the rest, split it into playlists of up to 100 songs and add each one.", at: 0)
-            }
-            if !problems.isEmpty { toast(.warning, limited.isEmpty || refreshing ? "Some links couldn’t be read" : "Only the first 100 songs were added", problems.joined(separator: "\n\n")) }
-            for source in found where source["kind"] as? String == "discover" && !refreshing {
-                let name = source["name"] as? String ?? "Discover"
-                let count = self.matches.filter { $0.song.sources.contains(name) }.count
-                let checked = source["checked"] as? Int ?? 0
-                if count > 0 {
-                    toast(.success, "Found \(count) \(count == 1 ? "match" : "matches") for your beat", "Out of \(checked) popular and similar songs. Each says where it came from: a genre playlist, or “Similar song”, which can stray from the genre.")
-                } else {
-                    toast(.info, "No matches for your beat yet", "Checked \(checked) popular and similar songs. Try more genres, or loosen the key and tempo rules.")
-                }
-            }
-        }
-    }
-
-    /// Looks up catalog key and tempo for every song not looked up yet; ranking against the beat is instant after that.
-    func findMatches() {
-        guard !pending.isEmpty else { return }
-        let ids = pending
-        run("spotify-features", request: ["ids": ids], status: "Looking up key and tempo…") { [weak self] event in
-            guard let self, event["event"] as? String == "features" else { return }
-            let features = event["features"] as? [String: [String: Any]] ?? [:]
-            let looked = Set(ids)
-            self.sources = self.sources.map { source in
-                var source = source
-                source["tracks"] = (source["tracks"] as? [[String: Any]] ?? []).map { track in
-                    guard let id = track["id"] as? String, looked.contains(id) else { return track }
-                    var track = track.merging(features[id] ?? [:]) { $1 }
-                    if features[id] == nil { track["key"] = nil; track["bpm"] = nil }
-                    track["looked_up"] = true
-                    return track
-                }
-                return source
-            }
-            self.saveSources()
-            let missing = (event["missing"] as? [String] ?? []).count
-            self.status = ""
-            if missing > 0 { toast(.info, "\(missing) of \(ids.count) songs can’t be ranked", "They aren’t in the key/tempo catalog yet, which is common for new releases. They’re listed under the songs that don’t fit.") }
-        }
-    }
-
-    func chooseBeat() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.audio]
-        panel.message = "Choose a beat. Crate detects its key and BPM, or reads them from its name or tags."
-        if panel.runModal() == .OK, let url = panel.url { analyzeBeat(url) }
-    }
-
-    func analyzeBeat(_ url: URL) {
-        guard engine == nil else { NSSound.beep(); return }
-        analyzingBeat = url.lastPathComponent
-        run("beat", request: ["path": url.path, "tempo_minimum": tempoMinimum], status: "Detecting key and BPM of \(url.lastPathComponent)…") { [weak self] event in
-            guard let self, event["event"] as? String == "beat" else { return }
-            self.beatTitle = event["title"] as? String
-            self.beatKey = event["key"] as? String
-            self.beatBPM = event["bpm"] as? Double
-            self.beatWarnings = event["warnings"] as? [String] ?? []
-            self.status = ""
-        }
-    }
-
-    func setBeatKey(_ raw: String) -> Bool {
-        let value = raw.trimmingCharacters(in: .whitespaces)
-        guard value.isEmpty || normalizeKey(value) != nil else { return false }
-        beatKey = value.isEmpty ? nil : normalizeKey(value)
-        beatWarnings = beatWarnings.filter { !$0.lowercased().contains("key") }
-        return true
-    }
-
-    func setBeatBPM(_ raw: String) -> Bool {
-        let value = raw.trimmingCharacters(in: .whitespaces)
-        guard value.isEmpty || Double(value).map({ $0 >= 40 && $0 <= 300 }) == true else { return false }
-        beatBPM = Double(value)
-        beatWarnings = beatWarnings.filter { warning in !["tempo", "beat", "time"].contains(where: warning.lowercased().contains) }
-        return true
-    }
-
-    func cancel() { engine?.cancel() }
-
-    func terminate() { engine?.terminate() }
-
-    private func run(_ name: String, request: [String: Any], status: String, onEvent: @escaping ([String: Any]) -> Void) {
-        guard engine == nil else { NSSound.beep(); return }
-        let failure = ["beat": "Could not analyze the beat", "spotify-lookup": "Could not add that link", "spotify-features": "Could not look up key and tempo", "spotify-discover": "Could not discover songs"][name] ?? "Match failed"
-        do {
-            let session = try Engine.newSession()
-            let requestURL = session.appendingPathComponent("request.json")
-            try JSONSerialization.data(withJSONObject: request).write(to: requestURL, options: .atomic)
-            operation = name
-            self.status = status
-            progress = nil
-            engine = try Engine(name, arguments: ["--request", requestURL.path], session: session, onEvent: { [weak self] event in
-                guard let self else { return }
-                switch event["event"] as? String {
-                case "progress":
-                    self.status = event["message"] as? String ?? self.status
-                    if let done = event["completed"] as? Double, let total = event["total"] as? Double, total > 0 { self.progress = done / total } else { self.progress = nil }
-                case "error":
-                    self.status = ""
-                    toast(.error, failure, event["message"] as? String ?? "Unknown error")
-                case "cancelled":
-                    self.status = ""
-                default:
-                    onEvent(event)
-                }
-            }, onExit: { [weak self] code, log in
-                guard let self else { return }
-                let receivedError = self.engine?.receivedError ?? false
-                self.engine = nil
-                self.operation = nil
-                self.progress = nil
-                self.analyzingBeat = nil
-                if code != 0 && code != 2 && !receivedError {
-                    self.status = ""
-                    toast(.error, failure, log.isEmpty ? "The engine stopped unexpectedly." : log)
-                }
-                self.next()
-            })
-        } catch {
-            operation = nil
-            analyzingBeat = nil
-            toast(.error, failure, error.localizedDescription)
-        }
-    }
-}
-
 // MARK: - App model
 
 final class AppModel: ObservableObject {
-    enum Tab: String { case download, organize, match }
-    @Published var tab: Tab = Tab(rawValue: UserDefaults.standard.string(forKey: "tab") ?? "") ?? .download {
-        didSet { UserDefaults.standard.set(tab.rawValue, forKey: "tab") }
+    /// In workflow order: find a song, grab it, file it. Crate always opens on the first.
+    enum Tab: String { case recommend, download, organize }
+    @Published var tab: Tab = .recommend {
+        didSet { if tab == .recommend { recommend.unseen = false } }
     }
     @Published var updating = false
     let downloads = DownloadStore()
     let organize = OrganizeStore()
-    let match = MatchStore()
+    let recommend = RecommendStore()
     private var updater: Engine?
 
     var busy: Bool { organize.busy || downloads.running || updating }
+
+    init() { recommend.app = self }
 
     func updateDownloader() {
         guard !updating, let session = try? Engine.newSession() else { return }
@@ -1438,6 +1186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Engine.pruneSessions()
         NSApp.activate(ignoringOtherApps: true)
+        VocalRemover.shared.offerOnFirstOpen()
         Updater.start()
     }
 
@@ -1469,7 +1218,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             model.downloads.stopAll()
             for job in model.downloads.jobs { job.engine?.process.waitUntilExit() }
         }
-        model.match.terminate()
+        model.recommend.terminate()
         return .terminateNow
     }
 }
@@ -1478,19 +1227,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 struct KeyBadge: View {
     let key: String?
+    var unsure = false
 
     var body: some View {
         if let key, !key.isEmpty {
             let wheel = camelot(key)
             HStack(spacing: 4) {
-                Text(key).fontWeight(.semibold)
+                Text(key + (unsure ? "?" : "")).fontWeight(.semibold)
                 if let wheel { Text("\(wheel.number)\(wheel.letter)").opacity(0.7) }
             }
             .font(.system(size: 12, design: .rounded))
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .foregroundStyle(tint)
-            .background(tint.opacity(0.16), in: Capsule())
+            .background(tint.opacity(unsure ? 0.06 : 0.16), in: Capsule())
+            .overlay { if unsure { Capsule().strokeBorder(tint.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 2])) } }
             .help("Key \(key)" + (wheel.map { " · Camelot \($0.number)\($0.letter)" } ?? ""))
         }
     }
@@ -1504,17 +1255,19 @@ struct KeyBadge: View {
 
 struct BPMBadge: View {
     let bpm: Double?
+    var unsure = false
 
     var body: some View {
         if let bpm {
             HStack(spacing: 3) {
-                Text(formatBPM(bpm)).fontWeight(.semibold).monospacedDigit()
+                Text(formatBPM(bpm) + (unsure ? "?" : "")).fontWeight(.semibold).monospacedDigit()
                 Text("BPM").opacity(0.7)
             }
             .font(.system(size: 12, design: .rounded))
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(.quaternary, in: Capsule())
+            .overlay { if unsure { Capsule().strokeBorder(Color.secondary.opacity(0.6), style: StrokeStyle(lineWidth: 1, dash: [3, 2])) } }
         }
     }
 }
@@ -1549,7 +1302,7 @@ struct FolderChip: View {
                 Image(systemName: "folder")
             }
         }
-        .menuStyle(.button)
+        .buttonMenu()
         // Keeps the menu arrow that SecondaryButtonStyle would drop; white label like the buttons.
         .buttonStyle(.bordered).tint(.primary)
         .fixedSize()
@@ -1577,6 +1330,7 @@ func loadFileURLs(_ providers: [NSItemProvider], _ done: @escaping ([URL]) -> Vo
 struct DownloadView: View {
     @EnvironmentObject var model: AppModel
     @ObservedObject var store: DownloadStore
+    @ObservedObject private var remover = VocalRemover.shared
     @State private var clipboardLink: String?
     @State private var dropTargeted = false
     @FocusState private var linkFocused: Bool
@@ -1618,9 +1372,20 @@ struct DownloadView: View {
     private var composer: some View {
         VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Text("Grab a track").font(.system(size: 22, weight: .bold))
-                Text("Paste a YouTube link. Crate downloads it, detects the key and BPM, and names the file for you.")
+                Text("Grab a song").font(.system(size: 22, weight: .bold))
+                Text("Paste a YouTube link. Crate downloads it and finds its key and tempo.")
                     .foregroundStyle(.secondary)
+            }
+            if let title = store.prefilledTitle {
+                Label {
+                    Text("From Recommend: ").foregroundColor(.secondary) + Text(title).fontWeight(.semibold) + Text(". Check the options, then press Download.").foregroundColor(.secondary)
+                } icon: {
+                    Image(systemName: "sparkles").foregroundStyle(accent)
+                }
+                .font(.system(size: 13))
+                .padding(.horizontal, 12).padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(accent.opacity(0.1), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
             }
             HStack(spacing: 10) {
                 HStack(spacing: 8) {
@@ -1650,35 +1415,68 @@ struct DownloadView: View {
                     .controlSize(.large)
                     .help(clipboardLink)
                 }
-            }
-            HStack(spacing: 12) {
-                Picker("Format", selection: $store.format) {
-                    Label("MP3 audio", systemImage: "waveform").tag("mp3")
-                    Label("MP4 video", systemImage: "film").tag("mp4")
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                HStack(spacing: 4) {
-                    Text("Save to").foregroundStyle(.secondary).fixedSize()
-                    FolderChip(label: "Save to", path: store.destination, placeholder: "Downloads", choose: store.chooseDestination)
-                }
-                Spacer()
-                Text(store.format == "mp3" ? "128 Am - Artist - Song.mp3" : "128 Am - Artist - Song.mp4")
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                    .help("Downloads are named BPM, key, then title. The key and BPM are also written into the file’s tags.")
                 Button {
                     store.submit()
                 } label: {
-                    Label(store.pendingLinks.count > 1 ? "Download \(store.pendingLinks.count)" : "Download", systemImage: "arrow.down.circle.fill")
-                        .padding(.horizontal, 6)
+                    Text(store.pendingLinks.count > 1 ? "Download \(store.pendingLinks.count)" : "Download").padding(.horizontal, 6)
                 }
-                .buttonStyle(.borderedProminent)
+                .prominentButton()
                 .controlSize(.large)
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(store.pendingLinks.isEmpty)
+            }
+            VStack(alignment: .leading, spacing: 9) {
+                acapellaOption
+                Toggle(isOn: $store.songFolders) {
+                    Text(store.makeAcapella && remover.ready ? "Put both in their own song folder" : "Put it in its own song folder")
+                }
+                .toggleStyle(.checkbox)
+                .help("A folder named with the key, tempo, artist and song, such as “140 Abm - Central Cee - Doja”.")
+            }
+            HStack(spacing: 8) {
+                Text("Saves to").foregroundStyle(.secondary)
+                Label(URL(fileURLWithPath: store.destination).lastPathComponent, systemImage: "folder.fill")
+                    .padding(.horizontal, 8).padding(.vertical, 3)
+                    .background(Theme.control, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .help(abbreviate(store.destination))
+                Button("Change…") { store.chooseDestination() }.buttonStyle(.link)
+                Spacer()
+                Picker("Format", selection: $store.format) {
+                    Text("Audio").tag("mp3")
+                    Text("Video").tag("mp4")
+                    Text("Both").tag("both")
+                }
+                .help("Audio saves an MP3. Video saves an MP4. Both saves the MP3 and the MP4; the acapella is made from the audio.")
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            .font(.system(size: 13))
+        }
+    }
+
+    @ViewBuilder private var acapellaOption: some View {
+        switch remover.state {
+        case .ready:
+            Toggle("Also make an acapella (vocals only)", isOn: $store.makeAcapella).toggleStyle(.checkbox)
+        case .missing:
+            VStack(alignment: .leading, spacing: 3) {
+                Toggle("Also make an acapella (vocals only)", isOn: .constant(false)).toggleStyle(.checkbox).disabled(true)
+                HStack(spacing: 4) {
+                    Text("Needs a 67 MB download first.").foregroundStyle(.secondary)
+                    Button("Get it") { remover.download() }.buttonStyle(.link)
+                }
+                .font(.caption)
+                .padding(.leading, 20)
+            }
+        case .downloading(let fraction):
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("Also make an acapella (vocals only)", isOn: .constant(false)).toggleStyle(.checkbox).disabled(true)
+                HStack(spacing: 8) {
+                    ProgressView(value: fraction).frame(width: 160)
+                    Text("Getting the vocal remover… " + remover.progressText).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                }
+                .padding(.leading, 20)
             }
         }
     }
@@ -1722,51 +1520,59 @@ struct DownloadView: View {
     }
 }
 
+/// One link's card: what it is, a plain checklist while it works, a question if Crate needs one, and the files it made.
 struct DownloadRow: View {
     @ObservedObject var job: DownloadJob
     let store: DownloadStore
+    @State private var fixing: UUID?
 
     var body: some View {
-        HStack(alignment: .center, spacing: 14) {
-            thumbnail
-            VStack(alignment: .leading, spacing: 5) {
-                HStack(spacing: 6) {
-                    Text(job.title).font(.system(size: 13, weight: .semibold)).lineLimit(1).truncationMode(.tail)
-                    Text(job.format.uppercased())
-                        .font(.system(size: 9, weight: .bold))
-                        .padding(.horizontal, 5).padding(.vertical, 1)
-                        .foregroundStyle(.secondary)
-                        .overlay(RoundedRectangle(cornerRadius: 3).strokeBorder(.tertiary))
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .center, spacing: 14) {
+                thumbnail
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(displayTitle).font(.system(size: 14, weight: .semibold)).lineLimit(1).truncationMode(.tail)
+                    if let file = job.files.last, job.count == 1 { badges(file) }
+                    else if !job.channel.isEmpty { Text(job.channel).font(.caption).foregroundStyle(.secondary) }
                 }
-                statusLine
+                Spacer(minLength: 8)
+                trailing
             }
-            Spacer(minLength: 8)
-            if let file = job.files.last, job.count == 1 {
-                if !file.warnings.isEmpty {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                        .help("Estimate may need review:\n" + file.warnings.joined(separator: "\n"))
+            switch job.state {
+            case .queued:
+                Text("Waiting for another download to finish…").font(.callout).foregroundStyle(.secondary)
+            case .running:
+                checklist
+            case .done:
+                ForEach(job.files) { file in
+                    if file.needsName {
+                        NameForm(file: file, askAll: job.askWhenUnsure, saving: job.saving == file.id) { artist, song, key, bpm in
+                            store.fileSong(job, file.id, artist: artist, song: song, key: key, bpm: bpm)
+                        }
+                    } else {
+                        savedFiles(file)
+                    }
                 }
-                CatalogBadge(catalog: file.catalog)
-                KeyBadge(key: file.key)
-                BPMBadge(bpm: file.bpm)
+                if job.files.contains(where: { !$0.needsName }) {
+                    Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(job.files.flatMap { [$0.url] + [$0.video, $0.vocals].compactMap { $0 } }) }
+                        .prominentButton()
+                }
+            case .failed:
+                Text(job.error ?? "Failed").font(.callout).foregroundStyle(.red).lineLimit(3).textSelection(.enabled).help(job.error ?? "")
+            case .cancelled:
+                Text("Cancelled").font(.callout).foregroundStyle(.secondary)
             }
-            actions
+            if let notice = job.notice {
+                Label(notice, systemImage: "info.circle").font(.caption).foregroundStyle(.orange).lineLimit(3).help(notice)
+            }
         }
-        .padding(12)
+        .padding(14)
         .background(Theme.raised, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
-        .onDrag {
-            guard let file = job.files.last else { return NSItemProvider() }
-            return NSItemProvider(contentsOf: file.url) ?? NSItemProvider()
-        }
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(job.files.contains(where: \.needsName) ? Color.orange.opacity(0.6) : Color.primary.opacity(0.06)))
         .contextMenu {
             if let file = job.files.last {
                 Button("Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(job.files.map(\.url)) }
                 Button("Open") { NSWorkspace.shared.open(file.url) }
-                Button("Copy File Name") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(file.url.lastPathComponent, forType: .string)
-                }
             }
             Button("Copy Link") {
                 NSPasteboard.general.clearContents()
@@ -1776,81 +1582,275 @@ struct DownloadRow: View {
         }
     }
 
+    private var displayTitle: String {
+        if job.count == 1, let file = job.files.last, !file.artist.isEmpty, !file.song.isEmpty { return "\(file.artist) – \(file.song)" }
+        return job.title
+    }
+
+    /// Key and BPM; a guess shows a “?”. Once the song is in its folder, clicking them corrects both and renames the files.
+    @ViewBuilder private func badges(_ file: SavedFile) -> some View {
+        let tags = HStack(spacing: 6) {
+            BPMBadge(bpm: file.bpm, unsure: file.bpmUnsure)
+            KeyBadge(key: file.key, unsure: file.keyUnsure)
+        }
+        HStack(spacing: 8) {
+            if file.filed {
+                Button { fixing = file.id } label: { tags }
+                    .buttonStyle(.plain)
+                    .help("Change the key or BPM. The folder and files are renamed to match.")
+                    .popover(isPresented: Binding(get: { fixing == file.id }, set: { if !$0 { fixing = nil } })) {
+                        KeyFixForm(file: file) { key, bpm in
+                            fixing = nil
+                            store.fileSong(job, file.id, artist: file.artist, song: file.song, key: key, bpm: bpm)
+                        }
+                    }
+            } else {
+                tags
+            }
+            CatalogBadge(catalog: file.catalog)
+            if file.filed && (file.keyUnsure || file.bpmUnsure) {
+                Text("\(file.keyUnsure && file.bpmUnsure ? "Key and BPM are" : file.keyUnsure ? "Key is" : "BPM is") a best guess. Click to change.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
     private var thumbnail: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 8, style: .continuous).fill(.quaternary)
             AsyncImage(url: job.thumbnail) { image in
                 image.resizable().aspectRatio(contentMode: .fill)
             } placeholder: {
-                Image(systemName: job.format == "mp3" ? "music.note" : "film").foregroundStyle(.tertiary)
+                Image(systemName: job.format == "mp4" ? "film" : job.format == "both" ? "play.rectangle.on.rectangle" : "music.note").foregroundStyle(.tertiary)
             }
         }
-        .frame(width: 96, height: 54)
+        .frame(width: 80, height: 45)
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(alignment: .bottomTrailing) {
-            if job.state == .done {
-                Image(systemName: "checkmark.circle.fill").symbolRenderingMode(.palette).foregroundStyle(.white, .green)
-                    .font(.system(size: 16)).padding(3)
+    }
+
+    @ViewBuilder private var trailing: some View {
+        switch job.state {
+        case .queued, .running:
+            Button("Cancel") { store.cancel(job) }
+        case .done:
+            if job.files.contains(where: \.needsName) {
+                Label("Needs your answer", systemImage: "exclamationmark.circle.fill").foregroundStyle(.orange).font(.system(size: 13, weight: .semibold))
+            } else {
+                Label("Done", systemImage: "checkmark.circle.fill").foregroundStyle(.green).font(.system(size: 13, weight: .semibold))
+            }
+        case .failed, .cancelled:
+            HStack(spacing: 8) {
+                Button("Try Again") { store.retry(job) }
+                Button("Remove") { store.remove(job) }
             }
         }
     }
 
-    @ViewBuilder private var statusLine: some View {
-        switch job.state {
-        case .queued:
-            Text("Waiting…").font(.caption).foregroundStyle(.secondary)
-        case .running:
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(job.phase + (job.fraction.map { " \(Int($0 * 100))%" } ?? "…"))
-                    if !job.detail.isEmpty { Text(job.detail).foregroundStyle(.tertiary) }
+    private struct Step {
+        let done: String
+        let doing: String
+        let todo: String
+    }
+
+    /// The steps this job will take, in the words of each state: finished, running, still to come.
+    private var steps: [Step] {
+        let what = job.acapella ? "both" : "it"
+        var list = [Step(done: "Downloaded", doing: "Downloading", todo: "Download"), Step(done: "Found key and tempo", doing: "Finding key and tempo", todo: "Find key and tempo")]
+        if job.acapella { list.append(Step(done: "Made the acapella", doing: "Making the acapella", todo: "Make the acapella")) }
+        if job.folder { list.append(Step(done: "Moved \(what) into a song folder", doing: "Moving \(what) into a song folder", todo: "Move \(what) into a song folder")) }
+        return list
+    }
+
+    /// The job's step as a position in `steps`, which leaves out the steps that are off.
+    private var current: Int {
+        switch job.step {
+        case 2: return 2
+        case 3: return job.acapella ? 3 : 2
+        default: return job.step
+        }
+    }
+
+    private var checklist: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(steps.enumerated()), id: \.offset) { index, step in
+                HStack(spacing: 9) {
+                    ZStack {
+                        Circle().fill(index < current ? Color.green : index == current ? accent : Theme.control)
+                        if index < current {
+                            Image(systemName: "checkmark").font(.system(size: 9, weight: .bold)).foregroundStyle(.black)
+                        } else {
+                            Text("\(index + 1)").font(.system(size: 10, weight: .semibold)).foregroundStyle(index == current ? .white : .secondary)
+                        }
+                    }
+                    .frame(width: 18, height: 18)
+                    Text(index < current ? step.done : index == current ? doing(step) : step.todo)
+                        .foregroundStyle(index < current ? .secondary : index == current ? .primary : .tertiary)
+                        .monospacedDigit()
                 }
-                .font(.caption).foregroundStyle(.secondary).monospacedDigit()
-                if let fraction = job.fraction {
-                    ProgressView(value: fraction).progressViewStyle(.linear).controlSize(.small)
-                } else {
-                    ProgressView().progressViewStyle(.linear).controlSize(.small)
-                }
+                .font(.system(size: 13))
             }
-        case .done:
-            if job.files.count == 1, let file = job.files.first {
-                Text(file.url.lastPathComponent).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+            if let fraction = job.fraction {
+                ProgressView(value: fraction).progressViewStyle(.linear).padding(.top, 2)
             } else {
-                Text("Saved \(job.files.count) files to \(job.files.first?.url.deletingLastPathComponent().lastPathComponent ?? "folder")")
+                ProgressView().progressViewStyle(.linear).padding(.top, 2)
+            }
+        }
+    }
+
+    private func doing(_ step: Step) -> String {
+        if job.phase.hasPrefix("Waiting for the other acapella") { return "Waiting for the other acapella to finish…" }
+        var text = step.doing + "…"
+        if current == 0, let fraction = job.fraction { text += " \(Int(fraction * 100))%" + (job.detail.isEmpty ? "" : " · " + job.detail) }
+        if job.step == 2, let left = timeLeft(job.fraction, since: job.stepStarted) { text += " " + left }
+        return text
+    }
+
+    private func fileLine(_ name: String, _ symbol: String) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol).frame(width: 16)
+            Text(name)
+        }
+    }
+
+    /// The song's folder and files, each draggable straight into a DAW.
+    private func savedFiles(_ file: SavedFile) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            if file.filed {
+                fileLine(file.url.deletingLastPathComponent().lastPathComponent, "folder.fill").foregroundStyle(.primary)
+            }
+            ForEach([(file.url, "music.note"), file.video.map { ($0, "film") }, file.vocals.map { ($0, "music.mic") }].compactMap { $0 }, id: \.0) { url, symbol in
+                fileLine(url.lastPathComponent, symbol)
+                    .foregroundStyle(.secondary)
+                    .padding(.leading, file.filed ? 22 : 0)
+                    .onDrag { NSItemProvider(contentsOf: url) ?? NSItemProvider() }
+                    .help("Drag into your DAW, or double-click to play")
+                    .onTapGesture(count: 2) { NSWorkspace.shared.open(url) }
+            }
+        }
+        .font(.system(size: 13))
+        .lineLimit(1).truncationMode(.middle)
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
+    }
+}
+
+/// Asks for what Crate couldn't tell, inline on the song's card, before it makes the song folder.
+struct NameForm: View {
+    let file: SavedFile
+    let askAll: Bool
+    let saving: Bool
+    let save: (String, String, String?, String?) -> Void
+    @State private var artist = ""
+    @State private var song = ""
+    @State private var key = ""
+    @State private var bpm = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(file.artist.isEmpty ? "Who’s the artist?" : "Check the details").font(.system(size: 14, weight: .semibold))
+            if !file.artist.isEmpty {
+                Text("Crate isn’t sure about the \(file.keyUnsure && file.bpmUnsure ? "key and tempo" : file.keyUnsure ? "key" : "tempo"). Fix anything that’s wrong, then save.")
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if let notice = job.notice {
-                Text(notice).font(.caption).foregroundStyle(.orange).lineLimit(2).help(notice)
+            HStack(alignment: .bottom, spacing: 8) {
+                field("Artist", "e.g. Central Cee", $artist)
+                field("Song", "Song name", $song)
+                if askAll {
+                    field("Key", "e.g. Am", $key).frame(width: 70)
+                    field("BPM", "e.g. 140", $bpm).frame(width: 70)
+                }
+                Button(saving ? "Saving…" : "Save") { save(artist, song, askAll ? key : nil, askAll ? bpm : nil) }
+                    .prominentButton()
+                    .disabled(saving || artist.trimmingCharacters(in: .whitespaces).isEmpty || song.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .keyboardShortcut(.defaultAction)
             }
-        case .failed:
-            Text(job.error ?? "Failed").font(.caption).foregroundStyle(.red).lineLimit(2).help(job.error ?? "")
-        case .cancelled:
-            Text("Cancelled").font(.caption).foregroundStyle(.secondary)
+        }
+        .padding(12)
+        .background(Theme.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+        .onAppear {
+            artist = file.artist
+            song = file.song
+            key = file.key ?? ""
+            bpm = formatBPM(file.bpm)
         }
     }
 
-    @ViewBuilder private var actions: some View {
-        HStack(spacing: 2) {
-            switch job.state {
-            case .queued, .running:
-                iconButton("xmark", "Cancel") { store.cancel(job) }
-            case .done:
-                iconButton("magnifyingglass", "Show in Finder") { NSWorkspace.shared.activateFileViewerSelecting(job.files.map(\.url)) }
-                iconButton("play.fill", "Open") { if let file = job.files.last { NSWorkspace.shared.open(file.url) } }
-            case .failed, .cancelled:
-                iconButton("arrow.clockwise", "Try Again") { store.retry(job) }
-                iconButton("xmark", "Remove") { store.remove(job) }
-            }
+    private func field(_ label: String, _ placeholder: String, _ text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(label).font(.caption).foregroundStyle(.secondary)
+            TextField(placeholder, text: text).textFieldStyle(.roundedBorder)
         }
     }
+}
 
-    private func iconButton(_ symbol: String, _ help: String, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Image(systemName: symbol).frame(width: 26, height: 26).contentShape(Rectangle())
+/// The popover behind a song's key and BPM: correct them and the folder and files are renamed.
+struct KeyFixForm: View {
+    let file: SavedFile
+    let save: (String, String) -> Void
+    @State private var key = ""
+    @State private var bpm = ""
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Key and tempo").font(.headline)
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Key").font(.caption).foregroundStyle(.secondary)
+                    TextField("e.g. Am", text: $key).textFieldStyle(.roundedBorder).frame(width: 90)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("BPM").font(.caption).foregroundStyle(.secondary)
+                    TextField("e.g. 140", text: $bpm).textFieldStyle(.roundedBorder).frame(width: 90)
+                }
+            }
+            Text("The folder and files are renamed to match.").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("Save") { save(key, bpm) }.prominentButton().keyboardShortcut(.defaultAction)
+            }
         }
-        .buttonStyle(.borderless)
-        .help(help)
+        .padding(16)
+        .frame(width: 260)
+        .onAppear {
+            key = file.key ?? ""
+            bpm = formatBPM(file.bpm)
+        }
+    }
+}
+
+/// Shown once, on first open, when no vocal model is on this Mac.
+struct VocalRemoverSheet: View {
+    @ObservedObject var remover = VocalRemover.shared
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "music.mic")
+                .font(.system(size: 26, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 56, height: 56)
+                .background(LinearGradient(colors: [Color(red: 0.11, green: 0.44, blue: 0.84), accent], startPoint: .top, endPoint: .bottom), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            if case .downloading(let fraction) = remover.state {
+                Text("Getting it ready…").font(.system(size: 17, weight: .bold))
+                ProgressView(value: fraction)
+                Text(remover.progressText).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                Button("Hide") { remover.showPrompt = false }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+                    .help("Keeps downloading. The acapella option turns on when it’s done.")
+            } else {
+                Text("Make acapellas in Crate").font(.system(size: 17, weight: .bold))
+                Text("Crate can pull the vocals out of any song you download, so you don’t need another app. It needs one extra file to do this.")
+                    .multilineTextAlignment(.center).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                Button { remover.download() } label: { Text("Download (67 MB)").frame(maxWidth: .infinity) }
+                    .prominentButton().controlSize(.large).keyboardShortcut(.defaultAction)
+                Button("Not Now") { remover.notNow() }
+                    .buttonStyle(.plain).foregroundStyle(.secondary)
+            }
+        }
+        .padding(28)
+        .frame(width: 380)
+        .interactiveDismissDisabled()
     }
 }
 
@@ -1877,9 +1877,9 @@ struct EditCell: View {
             .focused($focused)
             .disabled(!editable)
             .onAppear { text = value }
-            .onChange(of: value) { text = value }
+            .onChanged(value) { text = value }
             .onSubmit { save() }
-            .onChange(of: focused) { if !focused { save() } }
+            .onChanged(focused) { if !focused { save() } }
     }
 
     private func save() {
@@ -1893,6 +1893,7 @@ struct EditCell: View {
 
 struct OrganizeView: View {
     @ObservedObject var store: OrganizeStore
+    @ObservedObject private var remover = VocalRemover.shared
     @State private var dropTargeted = false
     @State private var showOptions = false
 
@@ -1924,8 +1925,8 @@ struct OrganizeView: View {
             Image(systemName: "square.stack.3d.down.right").font(.system(size: 44, weight: .light)).foregroundStyle(accent)
             VStack(spacing: 6) {
                 Text("Organize your library").font(.system(size: 22, weight: .bold))
-                Text("Drop audio files or folders. Crate detects key and BPM, groups each song with its vocals,\nand previews every new name before anything changes.")
-                    .multilineTextAlignment(.center).foregroundStyle(.secondary)
+                Text("Drop audio files or folders. Crate detects key and BPM, groups each song with its vocals, and previews every new name before anything changes.")
+                    .multilineTextAlignment(.center).foregroundStyle(.secondary).frame(maxWidth: 560)
             }
             HStack(spacing: 10) {
                 Button { store.chooseFiles() } label: { Label("Add Files…", systemImage: "doc.badge.plus") }
@@ -1954,37 +1955,69 @@ struct OrganizeView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    /// The counts and controls on one line, or the controls underneath when they don't fit.
     private var header: some View {
-        HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("\(store.records.count) \(store.records.count == 1 ? "file" : "files") · \(store.groupCount) song \(store.groupCount == 1 ? "folder" : "folders")").font(.headline)
-                HStack(spacing: 10) {
-                    Label("\(store.readyIndices.count) ready", systemImage: "checkmark.circle").foregroundStyle(.green)
-                    if store.verifiedCount > 0 { Label("\(store.verifiedCount) verified", systemImage: "checkmark.seal").foregroundStyle(.green).help("Key and BPM match the released song’s catalog listing") }
-                    if store.reviewCount > 0 { Label("\(store.reviewCount) to review", systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
-                    if store.missingCount > 0 { Label("\(store.missingCount) need a name", systemImage: "questionmark.circle").foregroundStyle(.red) }
-                }
-                .font(.caption)
+        FirstThatFits {
+            HStack(spacing: 10) {
+                counts
+                Spacer()
+                controls
             }
-            Spacer()
-            Toggle(isOn: $store.needsNameOnly) { Text("Needs name only") }
-                .toggleStyle(.button)
-                .disabled(store.missingCount == 0 && !store.needsNameOnly)
-            TextField("Filter", text: $store.search)
-                .textFieldStyle(.roundedBorder)
-                .frame(width: 170)
-            Menu {
-                Button("Add Files…") { store.chooseFiles() }
-                Button("Add Folders…") { store.chooseFolders() }
-                Divider()
-                Button("Rescan") { store.startScan() }
-                Button("Clear Batch") { store.clear() }
-            } label: {
-                Label("Add", systemImage: "plus")
+        } narrow: {
+            VStack(alignment: .leading, spacing: 10) {
+                counts
+                HStack(spacing: 10) { controls }
             }
-            .fixedSize()
-            .disabled(store.busy)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+    }
+
+    private var counts: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text("\(store.records.count) \(store.records.count == 1 ? "file" : "files") · \(store.groupCount) song \(store.groupCount == 1 ? "folder" : "folders")").font(.headline)
+            Flow(spacing: 10, lineSpacing: 3) {
+                Label("\(store.readyIndices.count) ready", systemImage: "checkmark.circle").foregroundStyle(.green)
+                if store.verifiedCount > 0 { Label("\(store.verifiedCount) verified", systemImage: "checkmark.seal").foregroundStyle(.green).help("Key and BPM match the released song’s catalog listing") }
+                if store.reviewCount > 0 { Label("\(store.reviewCount) to review", systemImage: "exclamationmark.triangle").foregroundStyle(.orange) }
+                if store.missingCount > 0 { Label("\(store.missingCount) need a name", systemImage: "questionmark.circle").foregroundStyle(.red) }
+                if store.acapellaHaveCount > 0 { Label("\(store.acapellaHaveCount) already \(store.acapellaHaveCount == 1 ? "has an acapella" : "have an acapella")", systemImage: "music.mic").foregroundStyle(.secondary) }
+                if !store.acapellaIDs.isEmpty { Label("\(store.acapellaIDs.count) \(store.acapellaIDs.count == 1 ? "acapella" : "acapellas") will be made", systemImage: "music.mic").foregroundStyle(accent) }
+            }
+            .font(.caption)
+        }
+    }
+
+    @ViewBuilder private var controls: some View {
+        if !store.acapellaCandidates.isEmpty {
+            switch remover.state {
+            case .ready:
+                Button("Tick All Missing") { store.tickAllMissing() }
+                    .disabled(store.busy || store.acapellaIDs.isSuperset(of: store.acapellaCandidates))
+                    .help("Tick “Make one” for every song that doesn’t have an acapella yet")
+            case .missing:
+                Button("Get Vocal Remover (67 MB)") { remover.download() }
+                    .help("Acapellas need a one-time 67 MB download")
+            case .downloading:
+                Text("Getting the vocal remover… " + remover.progressText).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+            }
+        }
+        Toggle(isOn: $store.needsNameOnly) { Text("Needs name only").whiteOnAccent() }
+            .toggleStyle(.button)
+            .disabled(store.missingCount == 0 && !store.needsNameOnly)
+        TextField("Filter", text: $store.search)
+            .textFieldStyle(.roundedBorder)
+            .frame(minWidth: 110, idealWidth: 170, maxWidth: 170)
+        Menu {
+            Button("Add Files…") { store.chooseFiles() }
+            Button("Add Folders…") { store.chooseFolders() }
+            Divider()
+            Button("Rescan") { store.startScan() }
+            Button("Clear Batch") { store.clear() }
+        } label: {
+            Label("Add", systemImage: "plus")
+        }
+        .fixedSize()
+        .disabled(store.busy)
     }
 
     private var table: some View {
@@ -2028,6 +2061,26 @@ struct OrganizeView: View {
                 EditCell(value: formatBPM(record["bpm"] as? Double), placeholder: "—", editable: store.editable(record, "bpm"), monospaced: true) { store.commit(row.index, "bpm", $0) }
             }
             .width(min: 50, ideal: 60)
+            TableColumn("Acapella") { row in
+                let record = store.record(row.index)
+                let id = record["id"] as? String ?? ""
+                switch record["acapella"] as? String {
+                case "has":
+                    Label("Has one", systemImage: "checkmark").font(.system(size: 12)).foregroundStyle(.green)
+                        .help("This song already has a (Vocals) file in this batch")
+                case "can":
+                    Toggle(isOn: Binding(get: { store.acapellaIDs.contains(id) }, set: { on in
+                        if on { store.acapellaIDs.insert(id) } else { store.acapellaIDs.remove(id) }
+                    })) { Text("Make one").font(.system(size: 12)) }
+                        .toggleStyle(.checkbox)
+                        .disabled(!remover.ready)
+                        .help(remover.ready ? "Make an acapella of this song while organizing. It goes in the song’s folder." : "Acapellas need the vocal remover: choose Get Vocal Remover above.")
+                default:
+                    Text(record["vocal"] as? Bool == true ? "Vocals" : "—").font(.system(size: 12)).foregroundStyle(.tertiary)
+                        .help(record["vocal"] as? Bool == true ? "This file is the acapella" : "Acapellas are made for songs, not samples or stems")
+                }
+            }
+            .width(min: 84, ideal: 96)
             TableColumn("New name") { row in
                 let record = store.record(row.index)
                 Text(store.newName(record))
@@ -2077,7 +2130,7 @@ struct OrganizeView: View {
                 .keyboardShortcut(.return, modifiers: .command)
                 .disabled(!store.canApply)
                 // Only prominent when it can run, so a disabled button doesn't read as the next thing to click.
-                if store.canApply { button.buttonStyle(.borderedProminent) } else { button.buttonStyle(.bordered) }
+                if store.canApply { button.prominentButton() } else { button.buttonStyle(.bordered) }
                 Text(applyCaption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             .fixedSize()
@@ -2184,499 +2237,80 @@ struct OrganizeView: View {
 
 }
 
-// MARK: - Match view
-
-struct MatchView: View {
-    @EnvironmentObject var model: AppModel
-    @ObservedObject var store: MatchStore
-    @State private var dropTargeted = false
-    @FocusState private var linkFocused: Bool
-    @AppStorage("matchAddMode") private var addMode = "link"
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack(alignment: .top, spacing: 18) {
-                Card { beatCard }
-                    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(accent, lineWidth: 1.5).opacity(store.analyzingBeat == nil ? 0 : 1))
-                    .frame(width: 440)
-                Card { addCard }
-            }
-            .fixedSize(horizontal: false, vertical: true)
-            Card { musicTray }
-            results
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .overlay {
-            if dropTargeted {
-                RoundedRectangle(cornerRadius: 16).strokeBorder(accent, lineWidth: 2).padding(8).allowsHitTesting(false)
-            }
-        }
-        .onDrop(of: [.fileURL, .url, .plainText], isTargeted: $dropTargeted) { providers in drop(providers) }
-        .onAppear { linkFocused = true }
-    }
-
-    private func stepTitle(_ number: Int, _ title: String, done: Bool) -> some View {
-        HStack(spacing: 10) {
-            ZStack {
-                Circle().fill(done ? accent : Color.primary.opacity(0.12))
-                if done { Image(systemName: "checkmark").font(.system(size: 11, weight: .heavy)).foregroundStyle(.white) } else { Text("\(number)").font(.system(size: 13, weight: .bold, design: .rounded)) }
-            }
-            .frame(width: 24, height: 24)
-            Text(title).font(.system(size: 20, weight: .bold))
-        }
-    }
-
-    private var beatCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                stepTitle(1, "Your beat", done: store.hasBeat && store.analyzingBeat == nil)
-                if let name = store.analyzingBeat {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("Detecting key and BPM of “\(name)”…").foregroundStyle(accent).lineLimit(1).truncationMode(.middle)
-                    }
-                    .help(name)
-                } else {
-                    Text(store.beatTitle ?? "Drop a beat here, or type its key and BPM.")
-                        .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                        .help(store.beatTitle ?? "")
-                }
-            }
-            HStack(spacing: 10) {
-                Group {
-                    LabeledField(label: "Key", value: store.beatKey ?? "", placeholder: "Am", width: 52, commit: store.setBeatKey)
-                    LabeledField(label: "BPM", value: formatBPM(store.beatBPM), placeholder: "140", width: 52, commit: store.setBeatBPM)
-                }
-                .disabled(store.analyzingBeat != nil)
-                KeyBadge(key: store.beatKey).fixedSize()
-                Spacer()
-                if store.analyzingBeat != nil {
-                    Button("Cancel") { store.cancel() }.fixedSize()
-                } else {
-                    Button { store.chooseBeat() } label: { Label("Choose…", systemImage: "waveform") }.fixedSize()
-                        .disabled(store.busy)
-                }
-            }
-            .frame(height: 34)
-            if !store.beatWarnings.isEmpty {
-                Label(store.beatWarnings.joined(separator: " · "), systemImage: "exclamationmark.triangle")
-                    .font(.caption).foregroundStyle(.orange).lineLimit(2)
-                    .help("Check these by ear, and type the right key or BPM if needed.")
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    private var addCard: some View {
-        let discover = addMode == "discover"
-        return VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack {
-                    stepTitle(2, "Add music", done: !store.sources.isEmpty)
-                    Spacer()
-                    Picker("How to add music", selection: $addMode) {
-                        Label("Paste Links", systemImage: "link").tag("link")
-                        Label("Discover", systemImage: "sparkles").tag("discover")
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .fixedSize()
-                    .onChange(of: addMode) { if addMode == "link" { linkFocused = true } }
-                }
-                if discover {
-                    Text("Crate finds popular songs, and songs like them, in your beat’s key and tempo.")
-                        .foregroundStyle(.secondary).lineLimit(1)
-                        .help("Crate reads Spotify’s public playlists for the genres you pick, keeps the songs that fit your beat, then asks ReccoBeats for similar songs. Similar songs can stray from the genre.")
-                } else {
-                    Text("Paste a Spotify playlist, album, or song link and click Add. Add as many as you like.")
-                        .foregroundStyle(.secondary).lineLimit(1)
-                        .help("In Spotify, choose Share ▸ Copy Link. Playlists must be public, and Crate reads up to their first 100 songs.")
-                }
-            }
-            if discover {
-                HStack(spacing: 10) {
-                    Text("Genres").foregroundStyle(.secondary)
-                    Menu {
-                        ForEach(MatchStore.allGenres, id: \.self) { genre in
-                            Toggle(genre, isOn: Binding(get: { store.genres.contains(genre) }, set: { on in
-                                if on { store.genres.insert(genre) } else { store.genres.remove(genre) }
-                            }))
-                        }
-                    } label: {
-                        Text(store.genres.isEmpty ? "Choose genres" : MatchStore.allGenres.filter(store.genres.contains).joined(separator: ", ")).lineLimit(1)
-                    }
-                    .menuStyle(.button)
-                    // Keeps the menu arrow that SecondaryButtonStyle would drop; white label like the buttons.
-                    .buttonStyle(.bordered).tint(.primary)
-                    .frame(maxWidth: 300, alignment: .leading)
-                    .help("Crate starts from Spotify’s popular playlists in these genres")
-                    Spacer(minLength: 8)
-                    if store.discovering { ProgressView().controlSize(.small) }
-                    Button { store.discover() } label: { Label("Find Songs", systemImage: "sparkles").padding(.horizontal, 4) }.fixedSize()
-                        .controlSize(.large)
-                        .disabled(!store.hasBeat || store.genres.isEmpty || store.discovering)
-                        .help(store.hasBeat ? "Find songs in your beat’s key and tempo from these genres. Takes about 15–30 seconds." : "Set your beat first")
-                }
-            } else {
-                HStack(spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "link").foregroundStyle(.secondary)
-                        TextField("Paste a Spotify link", text: $store.link)
-                            .textFieldStyle(.plain)
-                            .focused($linkFocused)
-                            .onSubmit { store.add() }
-                        if store.adding { ProgressView().controlSize(.small) }
-                    }
-                    .padding(.horizontal, 12)
-                    .frame(height: 34)
-                    .background(Theme.background, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(linkFocused ? accent.opacity(0.8) : Color.primary.opacity(0.12), lineWidth: linkFocused ? 2 : 1))
-                    Button { store.add(); linkFocused = true } label: { Label("Add", systemImage: "plus").padding(.horizontal, 4) }
-                        .controlSize(.large)
-                        .disabled(store.link.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-                .frame(height: 34)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-    }
-
-    private var musicTray: some View {
-        HStack(alignment: .center, spacing: 18) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack(spacing: 8) {
-                    Text("Your music").sectionTitle()
-                    Text(trayCaption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    if !store.sources.isEmpty {
-                        Menu {
-                            Button("Refresh All") { store.refresh() }
-                            Button("Switch All On") { store.solo(nil) }
-                            Divider()
-                            Button("Remove All") { store.removeAll() }
-                        } label: { Image(systemName: "ellipsis.circle") }
-                        .menuStyle(.borderlessButton)
-                        .fixedSize()
-                        .disabled(store.busy)
-                        .help("Refresh, switch on, or remove your music")
-                    }
-                    Spacer()
-                }
-                if store.sources.isEmpty {
-                    Text("Nothing added yet. Each link you add shows up here; click one to leave it out of the match.")
-                        .font(.callout).foregroundStyle(.tertiary)
-                } else {
-                    FlowLayout(spacing: 8) {
-                        // Keyed by source, so a chip never shows another source's loaded cover after the list changes.
-                        ForEach(store.sources.indices, id: \.self) { index in SourceChip(source: store.sources[index], store: store).id(store.sources[index]["id"] as? String ?? "\(index)") }
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            VStack(spacing: 6) {
-                if store.operation == "spotify-features" {
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("Finding matches…").font(.callout.weight(.semibold))
-                            if let progress = store.progress { ProgressView(value: progress) } else { ProgressView().progressViewStyle(.linear) }
-                        }
-                        .frame(width: 170)
-                        Button("Cancel") { store.cancel() }
-                    }
-                    .frame(height: 40)
-                } else {
-                    let ready = !store.busy && store.hasBeat && !store.pending.isEmpty
-                    let button = Button { store.findMatches() } label: {
-                        Label(findTitle, systemImage: "sparkle.magnifyingglass").padding(.horizontal, 8)
-                    }
-                    .controlSize(.large)
-                    .keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!ready)
-                    // Only prominent when it can run, so a disabled button doesn't read as the next thing to click.
-                    if ready { button.buttonStyle(.borderedProminent) } else { button.buttonStyle(.bordered) }
-                }
-                Text(findCaption).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-            }
-            .frame(minWidth: 230)
-            .fixedSize()
-        }
-    }
-
-    private var findTitle: String {
-        store.lookedUp.isEmpty || store.pending.isEmpty ? "Find Matches" : "Update Matches"
-    }
-
-    private var findCaption: String {
-        if store.operation == "spotify-features" { return store.status.replacingOccurrences(of: "Looking up key and tempo: ", with: "") }
-        if store.discovering { return "Discovering songs…" }
-        if store.adding { return "Reading links…" }
-        if store.analyzingBeat != nil { return "Waiting for your beat…" }
-        if store.sources.isEmpty { return "Add music first" }
-        if !store.hasBeat { return "Add your beat first" }
-        if store.enabledCount == 0 { return "Switch on some music" }
-        if store.pending.isEmpty { return "Up to date" }
-        return "\(store.pending.count) new \(store.pending.count == 1 ? "song" : "songs") to look up"
-    }
-
-    private var trayCaption: String {
-        guard !store.sources.isEmpty else { return "" }
-        let on = store.enabledCount == store.sources.count ? "" : " (\(store.enabledCount) of \(store.sources.count) on)"
-        return "\(store.library.count) songs\(on)"
-    }
-
-    @ViewBuilder private var results: some View {
-        if store.sources.isEmpty {
-            placeholder("music.note.list", "Find acapellas that fit your beat", "Set your beat, add Spotify playlists, albums, or songs, then click Find Matches.\nFor Liked Songs, add up to 100 of them to a new public playlist in Spotify and add its link.")
-        } else if store.lookedUp.isEmpty {
-            placeholder("sparkle.magnifyingglass", store.hasBeat ? "Ready to match" : "Add your beat", store.hasBeat ? "Click Find Matches to look up each song’s key and tempo and rank them against your beat." : "Drop a beat file above, or type its key and BPM, then click Find Matches.")
-        } else if !store.hasBeat {
-            placeholder("waveform", "Add your beat to rank your music", "Drop a beat file above, or type its key and BPM.")
-        } else {
-            let matches = store.matches
-            let misfits = store.misfits
-            VStack(alignment: .leading, spacing: 10) {
-                matchHeader(matches.count)
-                ScrollView {
-                    LazyVStack(spacing: 8) {
-                        if matches.isEmpty {
-                            Text(store.filteredOutCount > 0 ? "No matches pass these filters. Reset them, or loosen the key and tempo rules." : "Nothing is in your beat’s key and tempo yet. Widen the tempo range, include neighboring keys, or add more music.")
-                                .foregroundStyle(.secondary).frame(maxWidth: .infinity).padding(.vertical, 24)
-                        }
-                        ForEach(matches, id: \.song.id) { match in MatchRow(song: match.song, fit: match.fit, store: store, showVerdict: false) }
-                        if !misfits.isEmpty {
-                            Button {
-                                withAnimation(.snappy) { store.showMisfits.toggle() }
-                            } label: {
-                                Label("\(store.showMisfits ? "Hide" : "Show") \(misfits.count) not in your beat’s key and tempo", systemImage: store.showMisfits ? "chevron.up" : "chevron.down")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderless)
-                            .padding(.vertical, 6)
-                            if store.showMisfits {
-                                ForEach(misfits, id: \.song.id) { misfit in MatchRow(song: misfit.song, fit: misfit.fit, store: store, showVerdict: true).opacity(0.75) }
-                            }
-                        }
-                    }
-                    .padding(.bottom, 8)
-                }
-            }
-            .frame(maxHeight: .infinity, alignment: .top)
-        }
-    }
-
-    /// The match rules (key and tempo) first, then filters that only narrow the results.
-    private func matchHeader(_ count: Int) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("\(count) \(count == 1 ? "match" : "matches")").font(.headline)
-                    Text(ruleSummary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                }
-                Spacer()
-                Menu {
-                    Picker("Tempo range", selection: $store.rules.tempoPercent) {
-                        ForEach([3, 6, 10, 15], id: \.self) { Text("Within ±\($0)%").tag($0) }
-                    }
-                    .pickerStyle(.inline)
-                    Toggle("Count Half- and Double-Time", isOn: $store.rules.halfDouble)
-                } label: { Label("Tempo ±\(store.rules.tempoPercent)%", systemImage: "metronome") }
-                .fixedSize()
-                .help("How far the acapella may be sped up or slowed down to sit on the beat")
-                Menu {
-                    Text("Same key and relative major/minor always match")
-                    Toggle("Also Neighboring Keys (Camelot ±1)", isOn: $store.rules.neighbors)
-                    Picker("Transpose", selection: $store.rules.maxShift) {
-                        Text("Don’t Transpose").tag(0)
-                        ForEach(1...3, id: \.self) { Text("Transpose up to \($0) Semitone\($0 == 1 ? "" : "s")").tag($0) }
-                    }
-                    .pickerStyle(.inline)
-                } label: { Label(keyLabel, systemImage: "pianokeys") }
-                .fixedSize()
-                .help("Which keys count as a match for your beat")
-                TextField("Search", text: $store.search).textFieldStyle(.roundedBorder).frame(width: 150)
-            }
-            HStack(spacing: 8) {
-                Text("Filters").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                filterMenu("Vocals", store.filters.vocals == .vocals ? "Has vocals" : store.filters.vocals.rawValue, active: store.filters.vocals != .vocals, selection: $store.filters.vocals, help: "Rap and sung use the catalog’s speechiness, so treat them as a rough guide")
-                filterMenu("Energy", store.filters.energy == .any ? "Energy" : "\(store.filters.energy.rawValue) energy", active: store.filters.energy != .any, selection: $store.filters.energy, help: "How intense the original song is")
-                filterMenu("Mood", store.filters.mood == .any ? "Mood" : store.filters.mood.rawValue, active: store.filters.mood != .any, selection: $store.filters.mood, help: "Dark is sad or tense; bright is happy or upbeat")
-                Menu {
-                    Picker("Playlist", selection: $store.filters.source) {
-                        Text("All Your Music").tag(String?.none)
-                        ForEach(store.sourceNames, id: \.self) { Text($0).tag(String?.some($0)) }
-                    }
-                    .pickerStyle(.inline)
-                } label: { Text(store.filters.source ?? "All your music").lineLimit(1) }
-                .menuStyle(.button)
-                // Keeps the menu arrow that SecondaryButtonStyle would drop; white label like the buttons.
-                .buttonStyle(.bordered).tint(.primary)
-                .tint(store.filters.source == nil ? nil : accent)
-                .fixedSize()
-                if store.filters.active {
-                    Button("Reset Filters") { store.filters = MatchFilters() }.buttonStyle(.link)
-                    if store.filteredOutCount > 0 {
-                        Text("\(store.filteredOutCount) \(store.filteredOutCount == 1 ? "match" : "matches") hidden").font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-                Spacer()
-            }
-        }
-    }
-
-    private func filterMenu<Value: Hashable & RawRepresentable & CaseIterable>(_ title: String, _ label: String, active: Bool, selection: Binding<Value>, help: String) -> some View where Value.RawValue == String, Value.AllCases: RandomAccessCollection {
-        Menu {
-            Picker(title, selection: selection) {
-                ForEach(Array(Value.allCases), id: \.self) { Text($0.rawValue).tag($0) }
-            }
-            .pickerStyle(.inline)
-        } label: { Text(label).lineLimit(1) }
-        .menuStyle(.button)
-        // Keeps the menu arrow that SecondaryButtonStyle would drop; white label like the buttons.
-        .buttonStyle(.bordered).tint(.primary)
-        .tint(active ? accent : nil)
-        .fixedSize()
-        .help(help)
-    }
-
-    private var keyLabel: String {
-        var parts = ["Key"]
-        if store.rules.neighbors { parts.append("+ neighbors") }
-        if store.rules.maxShift > 0 { parts.append("± \(store.rules.maxShift) st") }
-        return parts.joined(separator: " ")
-    }
-
-    private var ruleSummary: String {
-        var parts: [String] = []
-        if let key = store.beatKey {
-            let relative = pitch(key).map { beat in
-                let target = beat.minor ? pitchNames[(beat.pitch + 3) % 12] : pitchNames[(beat.pitch + 9) % 12] + "m"
-                return " or \(target)"
-            } ?? ""
-            parts.append("In \(key)\(relative)\(store.rules.neighbors ? ", neighbors" : "")\(store.rules.maxShift > 0 ? ", or ±\(store.rules.maxShift) st away" : "")")
-        }
-        if let bpm = store.beatBPM {
-            parts.append("within ±\(store.rules.tempoPercent)% of \(formatBPM(bpm)) BPM\(store.rules.halfDouble ? " (or half/double)" : "")")
-        }
-        return parts.joined(separator: ", ")
-    }
-
-    private func placeholder(_ symbol: String, _ title: String, _ detail: String) -> some View {
-        VStack(spacing: 10) {
-            Image(systemName: symbol).font(.system(size: 34, weight: .light)).foregroundStyle(.tertiary)
-            Text(title).font(.headline).foregroundStyle(.secondary)
-            Text(detail).font(.callout).foregroundStyle(.tertiary)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private func drop(_ providers: [NSItemProvider]) -> Bool {
-        if providers.contains(where: { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }) {
-            return loadFileURLs(providers) { urls in if let url = urls.first { store.analyzeBeat(url) } }
-        }
-        for provider in providers {
-            if provider.canLoadObject(ofClass: URL.self) {
-                _ = provider.loadObject(ofClass: URL.self) { url, _ in
-                    if let url { DispatchQueue.main.async { store.link = url.absoluteString; store.add() } }
-                }
-            } else {
-                _ = provider.loadObject(ofClass: String.self) { text, _ in
-                    if let text { DispatchQueue.main.async { store.link = text; store.add() } }
-                }
-            }
-        }
-        return true
-    }
-}
-
-/// An added song, album, or playlist. Clicking it switches it in or out of the match; ✕ removes it.
-struct SourceChip: View {
-    let source: [String: Any]
-    @ObservedObject var store: MatchStore
-
-    var body: some View {
-        let id = source["id"] as? String ?? ""
-        let kind = source["kind"] as? String ?? "playlist"
-        let enabled = MatchStore.enabled(source)
-        let count = (source["tracks"] as? [Any])?.count ?? 0
-        let beat = source["beat"] as? [String: Any]
-        // A Discover search aimed at another key or tempo than the beat's now.
-        let stale = kind == "discover" && (beat?["key"] as? String != store.beatKey || beat?["bpm"] as? Double != store.beatBPM)
-        HStack(spacing: 7) {
-            Image(systemName: enabled ? "checkmark.circle.fill" : "circle").foregroundStyle(enabled ? accent : Color.secondary)
-            AsyncImage(url: (source["image"] as? String).flatMap(URL.init(string:))) { image in image.resizable().scaledToFill() } placeholder: {
-                Image(systemName: kind == "track" ? "music.note" : kind == "album" ? "square.stack" : kind == "discover" ? "sparkles" : "music.note.list").font(.system(size: 10)).foregroundStyle(kind == "discover" ? accent : .secondary)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity).background(Color.secondary.opacity(0.2))
-            }
-            .frame(width: 22, height: 22)
-            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-            VStack(alignment: .leading, spacing: 0) {
-                Text(source["name"] as? String ?? "Untitled").lineLimit(1)
-                Text(kind == "track" ? "Song · \(source["subtitle"] as? String ?? "")" : kind == "discover" ? "\(source["subtitle"] as? String ?? "Discover") · \(count) \(count == 1 ? "song" : "songs")" : "\(kind == "album" ? "Album" : "Playlist") · \(count) \(count == 1 ? "song" : "songs")")
-                    .font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
-            }
-            .frame(maxWidth: 220, alignment: .leading)
-            if stale {
-                Button { store.refresh() } label: { Image(systemName: "arrow.clockwise.circle.fill").foregroundStyle(.orange) }
-                    .buttonStyle(.plain)
-                    .disabled(store.busy)
-                    .help("This search was for \([beat?["key"] as? String, (beat?["bpm"] as? Double).map { formatBPM($0) + " BPM" }].compactMap { $0 }.joined(separator: " · ")). Click to search again for your current beat.")
-            }
-            if source["limited"] as? Bool == true {
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    .help("Only the first 100 songs were added. Spotify doesn’t show Crate more without signing in; split the playlist into playlists of up to 100 songs to match the rest.")
-            }
-            Button { store.remove(id) } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.tertiary) }
-                .buttonStyle(.plain)
-                .disabled(store.busy)
-                .help("Remove")
-        }
-        .font(.system(size: 12))
-        .padding(.leading, 8)
-        .padding(.trailing, 8)
-        .padding(.vertical, 5)
-        .background(enabled ? accent.opacity(0.14) : Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(enabled ? accent.opacity(0.45) : Color.primary.opacity(0.1)))
-        .opacity(enabled ? 1 : 0.6)
-        .contentShape(Rectangle())
-        .onTapGesture { if !store.busy { store.toggle(id) } }
-        .help(enabled ? "Included in the match. Click to leave it out." : "Left out. Click to include it.")
-        .contextMenu {
-            Button("Only This") { store.solo(id) }
-            Button("Switch All On") { store.solo(nil) }
-            Divider()
-            if kind != "discover" {
-                Button("Open in Spotify") { NSWorkspace.shared.open(URL(string: "https://open.spotify.com/\(kind)/\(id)")!) }
-            }
-            Button("Remove") { store.remove(id) }
-        }
-    }
-}
-
 /// Lays children out left to right, wrapping onto new lines like text.
+@available(macOS 13, *)
 struct FlowLayout: Layout {
     var spacing: CGFloat = 8
+    /// Between lines; the same as `spacing` unless set.
+    var lineSpacing: CGFloat?
+
+    private struct Line {
+        var items: [(index: Int, size: CGSize)] = []
+        var width: CGFloat = 0
+        var height: CGFloat = 0
+    }
+
+    private func lines(_ subviews: Subviews, width: CGFloat) -> [Line] {
+        var lines = [Line()]
+        for index in subviews.indices {
+            var size = subviews[index].sizeThatFits(.unspecified)
+            // Something wider than a whole line is squeezed to fit instead of running off the edge.
+            if size.width > width { size = subviews[index].sizeThatFits(ProposedViewSize(width: width, height: nil)) }
+            var line = lines[lines.count - 1]
+            if !line.items.isEmpty && line.width + spacing + size.width > width { lines.append(Line()); line = Line() }
+            line.width += (line.items.isEmpty ? 0 : spacing) + size.width
+            line.height = max(line.height, size.height)
+            line.items.append((index, size))
+            lines[lines.count - 1] = line
+        }
+        return lines
+    }
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let width = proposal.width ?? .infinity
-        var x: CGFloat = 0, y: CGFloat = 0, row: CGFloat = 0, widest: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > 0 && x + size.width > width { x = 0; y += row + spacing; row = 0 }
-            x += size.width + spacing
-            row = max(row, size.height)
-            widest = max(widest, x - spacing)
-        }
-        return CGSize(width: proposal.width ?? widest, height: y + row)
+        let lines = lines(subviews, width: proposal.width ?? .infinity)
+        let height = lines.reduce(0) { $0 + $1.height } + CGFloat(lines.count - 1) * (lineSpacing ?? spacing)
+        return CGSize(width: lines.map(\.width).max() ?? 0, height: height)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var x = bounds.minX, y = bounds.minY, row: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if x > bounds.minX && x + size.width > bounds.maxX { x = bounds.minX; y += row + spacing; row = 0 }
-            subview.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
-            x += size.width + spacing
-            row = max(row, size.height)
+        var y = bounds.minY
+        // Half a point of slack: the width handed back can be rounded just under what the line needs.
+        for line in lines(subviews, width: bounds.width + 0.5) {
+            var x = bounds.minX
+            for (index, size) in line.items {
+                subviews[index].place(at: CGPoint(x: x, y: y + (line.height - size.height) / 2), proposal: ProposedViewSize(size))
+                x += size.width + spacing
+            }
+            y += line.height + (lineSpacing ?? spacing)
+        }
+    }
+}
+
+/// Deals children into equal columns, left to right. Each column keeps its own heights, so opening one card doesn't leave a gap beside it.
+@available(macOS 13, *)
+struct ColumnsLayout: Layout {
+    var columns: Int
+    var spacing: CGFloat
+
+    private func columnWidth(_ width: CGFloat) -> CGFloat { max(0, (width - spacing * CGFloat(columns - 1)) / CGFloat(columns)) }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.replacingUnspecifiedDimensions(by: CGSize(width: 600, height: 0)).width
+        var heights = Array(repeating: CGFloat(0), count: columns)
+        for index in subviews.indices {
+            heights[index % columns] += (index < columns ? 0 : spacing) + subviews[index].sizeThatFits(ProposedViewSize(width: columnWidth(width), height: nil)).height
+        }
+        return CGSize(width: width, height: heights.max() ?? 0)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let width = columnWidth(bounds.width)
+        var bottoms = Array(repeating: bounds.minY, count: columns)
+        for index in subviews.indices {
+            let column = index % columns
+            let height = subviews[index].sizeThatFits(ProposedViewSize(width: width, height: nil)).height
+            subviews[index].place(at: CGPoint(x: bounds.minX + CGFloat(column) * (width + spacing), y: bottoms[column]), proposal: ProposedViewSize(width: width, height: height))
+            bottoms[column] += height + spacing
         }
     }
 }
@@ -2700,9 +2334,9 @@ struct LabeledField: View {
                 .frame(width: width)
                 .focused($focused)
                 .onAppear { text = value }
-                .onChange(of: value) { text = value }
+                .onChanged(value) { text = value }
                 .onSubmit { save() }
-                .onChange(of: focused) { if !focused { save() } }
+                .onChanged(focused) { if !focused { save() } }
         }
     }
 
@@ -2715,187 +2349,230 @@ struct LabeledField: View {
     }
 }
 
-struct MatchRow: View {
-    @EnvironmentObject var model: AppModel
-    let song: SpotifySong
-    let fit: Fit?
-    @ObservedObject var store: MatchStore
-    let showVerdict: Bool
-
-    var body: some View {
-        HStack(spacing: 12) {
-            AsyncImage(url: song.image) { image in image.resizable().scaledToFill() } placeholder: {
-                Image(systemName: "music.note").foregroundStyle(.tertiary).frame(maxWidth: .infinity, maxHeight: .infinity).background(.quaternary)
-            }
-            .frame(width: 40, height: 40)
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(song.name).fontWeight(.semibold).lineLimit(1)
-                Text(([song.artist] + song.sources.prefix(2)).filter { !$0.isEmpty }.joined(separator: " · "))
-                    .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    .help(song.sources.joined(separator: "\n"))
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            if song.likelyInstrumental {
-                Image(systemName: "pianokeys").foregroundStyle(.secondary).help("The catalog rates this mostly instrumental; there may be little vocal to pull.")
-            }
-            KeyBadge(key: song.key)
-            BPMBadge(bpm: song.bpm)
-            if let fit {
-                VStack(alignment: .trailing, spacing: 2) {
-                    Text(fit.tempoText).monospacedDigit()
-                    if let keyText = fit.keyText { Text(keyText).foregroundStyle(.secondary) }
-                }
-                .font(.system(size: 11))
-                .frame(width: 140, alignment: .trailing)
-                .help(tempoHelp(fit))
-                verdict(fit)
-            } else {
-                Text(song.key == nil ? "Not in catalog" : "Add a beat")
-                    .font(.system(size: 11)).foregroundStyle(.secondary).frame(width: 140, alignment: .trailing)
-                    .help("ReccoBeats has no key and tempo for this song yet.")
-            }
-            Menu {
-                Button("Download Acapella") {
-                    model.downloads.enqueue("ytsearch1:" + song.acapellaQuery, title: song.acapellaQuery)
-                    toast(.success, "Acapella queued in Download", "Downloading the top YouTube result for “\(song.acapellaQuery)”. Check it’s the right one in Download (⌘1).")
-                }
-                Button("Search YouTube for Acapella") {
-                    NSWorkspace.shared.open(URL(string: "https://www.youtube.com/results?search_query=" + (song.acapellaQuery.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? ""))!)
-                }
-                Divider()
-                Button("Open in Spotify") { NSWorkspace.shared.open(song.url) }
-                Button("Copy Song Link") {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(song.url.absoluteString, forType: .string)
-                }
-            } label: {
-                Image(systemName: "ellipsis.circle")
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
-        }
-        .padding(10)
-        .background(Theme.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Color.primary.opacity(0.06)))
-    }
-
-    @ViewBuilder private func verdict(_ fit: Fit) -> some View {
-        let fits = !showVerdict
-        let color: Color = !fits ? .secondary : fit.score >= 80 ? .green : fit.score >= 60 ? accent : .orange
-        Group {
-            if !fits {
-                Text("No fit")
-            } else {
-                Text("\(fit.score)").monospacedDigit()
-            }
-        }
-        .font(.system(size: 12, weight: .bold, design: .rounded))
-        .frame(width: 44, height: 24)
-        .foregroundStyle(color)
-        .background(color.opacity(0.15), in: Capsule())
-        .help(fits ? "Fit score out of 100: tempo change and key shift lower it." : "Not in your beat’s key and tempo. The numbers show how far off it is.")
-    }
-
-    private func tempoHelp(_ fit: Fit) -> String {
-        guard let beat = store.beatBPM, let bpm = song.bpm else { return "Key only: the beat has no BPM." }
-        let target = beat / fit.multiple
-        return "Catalog: \(song.key ?? "?") · \(formatBPM(bpm)) BPM (an estimate; check by ear).\nWarp the acapella to \(formatBPM((target * 100).rounded() / 100)) BPM" + (fit.multiple == 2 ? ", half the beat’s tempo." : fit.multiple == 0.5 ? ", double the beat’s tempo." : ".") + (fit.shift == 0 ? "" : " Transpose it \(fit.shift > 0 ? "up" : "down") \(abs(fit.shift)) semitone\(abs(fit.shift) == 1 ? "" : "s").")
-    }
-}
-
 // MARK: - Window
 
 struct ContentView: View {
     @EnvironmentObject var model: AppModel
+    @ObservedObject private var remover = VocalRemover.shared
+    @ObservedObject private var ai = AIConnection.shared
+    @ObservedObject var recommend: RecommendStore
     @AppStorage("tempoMinimum") private var tempoRange = 85.0
     @AppStorage("verifyCatalog") private var verify = true
 
     var body: some View {
         Group {
             switch model.tab {
+            case .recommend: RecommendView(store: model.recommend)
             case .download: DownloadView(store: model.downloads)
             case .organize: OrganizeView(store: model.organize)
-            case .match: MatchView(store: model.match)
             }
         }
-        .frame(minWidth: 900, minHeight: 620)
+        .frame(minWidth: 700, minHeight: 610)
         .background(Theme.background)
         .overlay(alignment: .topTrailing) { ToastStack() }
+        .sheet(isPresented: $remover.showPrompt) { VocalRemoverSheet() }
+        .sheet(isPresented: $ai.showSheet) { ConnectSheet() }
+        .sheet(isPresented: $recommend.showMemory) { MemorySheet(store: recommend) }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            remover.refresh()
+            ai.refresh()
+        }
         .tint(accent)
         .buttonStyle(SecondaryButtonStyle())
         .preferredColorScheme(.dark)
-        .toolbarBackground(Theme.surface, for: .windowToolbar)
-        .toolbarBackground(.visible, for: .windowToolbar)
+        .windowToolbarBackground(Theme.surface)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Picker("Mode", selection: $model.tab) {
+                    // A dot on Recommend when its ideas arrived while another tab was showing.
+                    Label(recommend.unseen ? "Recommend •" : "Recommend", systemImage: "sparkles").tag(AppModel.Tab.recommend)
                     Label("Download", systemImage: "arrow.down.circle").tag(AppModel.Tab.download)
                     Label("Organize", systemImage: "square.stack.3d.down.right").tag(AppModel.Tab.organize)
-                    Label("Match", systemImage: "music.mic").tag(AppModel.Tab.match)
                 }
                 .pickerStyle(.segmented)
                 .labelStyle(.titleAndIcon)
                 .fixedSize()
             }
+            DevToolbarItem()
             ToolbarItem(placement: .primaryAction) {
-                Menu {
-                    Picker("Use cookies from", selection: Binding(get: { model.downloads.cookiesBrowser }, set: { model.downloads.cookiesBrowser = $0 })) {
-                        Text("No browser").tag("")
-                        ForEach(["safari", "chrome", "brave", "firefox", "edge", "vivaldi", "opera"], id: \.self) { browser in
-                            Text(browser.capitalized).tag(browser)
+                HStack(spacing: 8) {
+                    Menu {
+                        Picker("Use cookies from", selection: Binding(get: { model.downloads.cookiesBrowser }, set: { model.downloads.cookiesBrowser = $0 })) {
+                            Text("No browser").tag("")
+                            ForEach(["safari", "chrome", "brave", "firefox", "edge", "vivaldi", "opera"], id: \.self) { browser in
+                                Text(browser.capitalized).tag(browser)
+                            }
                         }
-                    }
-                    .help("For age-restricted videos or “confirm you’re not a bot” errors, borrow your signed-in YouTube session.")
-                    Picker("Tempo range", selection: $tempoRange) {
-                        ForEach([70.0, 75, 85, 90], id: \.self) { low in
-                            Text("\(Int(low))–\(Int(low * 2)) BPM").tag(low)
+                        .help("For age-restricted videos or “confirm you’re not a bot” errors, borrow your signed-in YouTube session.")
+                        Picker("Tempo range", selection: $tempoRange) {
+                            ForEach([70.0, 75, 85, 90], id: \.self) { low in
+                                Text("\(Int(low))–\(Int(low * 2)) BPM").tag(low)
+                            }
                         }
+                        .help("Detected tempos are halved or doubled to land in this range. Labels and tags you already have are kept as-is. Rescan to apply to a loaded batch.")
+                        Toggle("Check Songs Against Catalog", isOn: $verify)
+                            .help("After a scan, looks up released songs (not beats) on ReccoBeats, which serves Spotify’s key and tempo, and marks matches as Verified. Sends the artist and title, never audio. The scan’s values are kept either way.")
+                        Picker("When Crate Isn’t Sure", selection: Binding(get: { model.downloads.askWhenUnsure }, set: { model.downloads.askWhenUnsure = $0 })) {
+                            Text("Ask Only If the Artist Is Unknown").tag(false)
+                            Text("Ask Whenever It’s Unsure").tag(true)
+                        }
+                        .help("Before making a song folder, Crate can stop and ask you for the artist, or also for a key or tempo it isn’t sure about.")
+                        Divider()
+                        Button("Ideas By: \(ai.label)…") { ai.showSheet = true }
+                        Button("What Crate Remembers…") { recommend.showMemory = true }
+                        Divider()
+                        switch remover.state {
+                        case .ready: Button("Vocal Remover Installed") {}.disabled(true)
+                        case .missing: Button("Get Vocal Remover (67 MB)") { remover.download() }
+                        case .downloading(let fraction): Button("Getting Vocal Remover… \(Int(fraction * 100))%") {}.disabled(true)
+                        }
+                        // Grouped because a menu takes at most ten items before Xcode 15.
+                        Group {
+                            Divider()
+                            Button(model.updating ? "Updating Downloader…" : "Update Downloader") { model.updateDownloader() }.disabled(model.updating)
+                            Button("Open Backups Folder") { model.organize.openBackups() }
+                            Divider()
+                            Button(DevBuild.versionLine) {}.disabled(true)
+                        }
+                    } label: {
+                        Image(systemName: "gearshape")
                     }
-                    .help("Detected tempos are halved or doubled to land in this range. Labels and tags you already have are kept as-is. Rescan to apply to a loaded batch.")
-                    Toggle("Check Songs Against Catalog", isOn: $verify)
-                        .help("After a scan, looks up released songs (not beats) on ReccoBeats, which serves Spotify’s key and tempo, and marks matches as Verified. Sends the artist and title, never audio. The scan’s values are kept either way.")
-                    Divider()
-                    Button(model.updating ? "Updating Downloader…" : "Update Downloader") { model.updateDownloader() }.disabled(model.updating)
-                    Button("Open Backups Folder") { model.organize.openBackups() }
-                } label: {
-                    Image(systemName: "gearshape")
+                    .help("Settings")
                 }
-                .help("Settings")
             }
         }
     }
 }
 
+/// Which local build is running, from the stamp build.py writes into Info.plist. Releases carry none, so this is nil.
+struct DevBuild: Equatable {
+    var commit: String?
+    var branch: String?
+    var dirty = false
+    var built: Date?
+
+    static let current = from(Bundle.main.infoDictionary)
+
+    /// "abc1234-dirty", or nil when the commit is unknown.
+    var commitLabel: String? { commit.map { dirty ? "\($0)-dirty" : $0 } }
+
+    /// "main · abc1234-dirty · built 3:42 PM", with the date when it wasn't built today.
+    func summary(now: Date = Date(), calendar: Calendar = .current) -> String {
+        var parts = [branch, commitLabel].compactMap { $0?.isEmpty == false ? $0 : nil }
+        if let built {
+            let time = DateFormatter()
+            time.calendar = calendar
+            time.timeZone = calendar.timeZone
+            time.setLocalizedDateFormatFromTemplate(calendar.isDate(built, inSameDayAs: now) ? "jmm" : "MMMdjmm")
+            parts.append("built " + time.string(from: built))
+        }
+        return parts.isEmpty ? "local build" : parts.joined(separator: " · ")
+    }
+
+    static func from(_ info: [String: Any]?) -> DevBuild? {
+        guard let info, info["CrateDevBuild"] as? Bool == true else { return nil }
+        return DevBuild(commit: info["CrateBuildCommit"] as? String, branch: info["CrateBuildBranch"] as? String,
+                        dirty: info["CrateBuildDirty"] as? Bool ?? false,
+                        built: (info["CrateBuildDate"] as? String).flatMap { ISO8601DateFormatter().date(from: $0) })
+    }
+
+    /// "Version 2.2.0", plus the build for a local one.
+    static var versionLine: String {
+        "Version \(Updater.version)" + (current.map { " (dev build: \($0.summary()))" } ?? "")
+    }
+}
+
+/// The DEV tag as its own toolbar item before the gear, without the glass capsule macOS 26 gives toolbar items.
+struct DevToolbarItem: ToolbarContent {
+    var body: some ToolbarContent {
+        // Apple silicon only: the Intel build runs on macOS 12, where a conditional toolbar item isn't allowed.
+        #if compiler(>=6.2) && arch(arm64)
+        if #available(macOS 26, *) {
+            ToolbarItem(placement: .primaryAction) { DevTag() }.sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .primaryAction) { DevTag() }
+        }
+        #else
+        ToolbarItem(placement: .primaryAction) { DevTag() }
+        #endif
+    }
+}
+
+/// An orange DEV tag in the toolbar on a local build; hover for which one.
+struct DevTag: View {
+    var body: some View {
+        if let dev = DevBuild.current {
+            Text("DEV")
+                .font(.system(size: 9, weight: .bold))
+                .foregroundColor(.white)
+                .padding(.horizontal, 5)
+                .padding(.vertical, 2)
+                .background(Color.orange, in: RoundedRectangle(cornerRadius: 3, style: .continuous))
+                .fixedSize()
+                .help("Development build: \(dev.summary())")
+                .accessibilityLabel("Development build, \(dev.summary())")
+        }
+    }
+}
+
 @main
+enum CrateMain {
+    /// macOS 13 and later get a single window; macOS 12 (Intel Macs) a window group.
+    static func main() {
+        if #available(macOS 13, *) { CrateApp.main() } else { CrateAppMonterey.main() }
+    }
+}
+
+@available(macOS 13, *)
 struct CrateApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
 
     var body: some Scene {
         Window("Crate", id: "main") {
-            ContentView().environmentObject(delegate.model)
+            ContentView(recommend: delegate.model.recommend).environmentObject(delegate.model)
         }
         .defaultSize(width: 1080, height: 760)
         .windowToolbarStyle(.unified(showsTitle: false))
-        .commands {
-            CommandGroup(replacing: .appInfo) {
-                Button("About Crate") {
-                    alert("Crate", "Download from YouTube and organize your library, with key and BPM in every filename.\n\n128 Am - Artist - Song.mp3\n80 Fm - Artist - Song/Artist - Song.mp3\n\nPowered by yt-dlp, Essentia, Mutagen, Deno, and FFmpeg. Key and tempo are estimates, not musical ground truth.")
-                }
-                Button("Check for Updates…") { Updater.checkNow() }
-                Button("Update Downloader") { delegate.model.updateDownloader() }
+        .commands { CrateCommands(model: delegate.model) }
+    }
+}
+
+struct CrateAppMonterey: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
+
+    var body: some Scene {
+        WindowGroup("Crate") {
+            ContentView(recommend: delegate.model.recommend).environmentObject(delegate.model)
+                .frame(idealWidth: 1080, idealHeight: 760)
+        }
+        // Files opened from Finder go to AppDelegate; otherwise this opens a second window and keeps one of them.
+        .handlesExternalEvents(matching: [])
+        .windowToolbarStyle(.unified(showsTitle: false))
+        .commands { CrateCommands(model: delegate.model) }
+    }
+}
+
+struct CrateCommands: Commands {
+    let model: AppModel
+
+    var body: some Commands {
+        CommandGroup(replacing: .appInfo) {
+            Button("About Crate") {
+                alert("Crate", "Find vocals for your beat, download them with their acapella, and organize your library, with key and BPM in every filename.\n\n128 Am - Artist - Song.mp3\n80 Fm - Artist - Song/Artist - Song.mp3\n\nPowered by yt-dlp, Essentia, Mutagen, Deno, and FFmpeg. Key and tempo are estimates, not musical ground truth.\n\n\(DevBuild.versionLine)")
             }
-            CommandGroup(replacing: .newItem) {
-                Button("Download") { delegate.model.tab = .download }.keyboardShortcut("1")
-                Button("Organize") { delegate.model.tab = .organize }.keyboardShortcut("2")
-                Button("Match") { delegate.model.tab = .match }.keyboardShortcut("3")
-                Divider()
-                Button("Add Files…") { delegate.model.tab = .organize; delegate.model.organize.chooseFiles() }.keyboardShortcut("o")
-                Button("Add Folders…") { delegate.model.tab = .organize; delegate.model.organize.chooseFolders() }.keyboardShortcut("o", modifiers: [.command, .shift])
-                Divider()
-                Button("Open Downloads Folder") { NSWorkspace.shared.open(URL(fileURLWithPath: delegate.model.downloads.destination)) }
-                Button("Open Backups Folder") { delegate.model.organize.openBackups() }
-            }
+            Button("Check for Updates…") { Updater.checkNow() }
+            Button("Update Downloader") { model.updateDownloader() }
+        }
+        CommandGroup(replacing: .newItem) {
+            Button("Recommend") { model.tab = .recommend }.keyboardShortcut("1")
+            Button("Download") { model.tab = .download }.keyboardShortcut("2")
+            Button("Organize") { model.tab = .organize }.keyboardShortcut("3")
+            Divider()
+            Button("Add Files…") { model.tab = .organize; model.organize.chooseFiles() }.keyboardShortcut("o")
+            Button("Add Folders…") { model.tab = .organize; model.organize.chooseFolders() }.keyboardShortcut("o", modifiers: [.command, .shift])
+            Divider()
+            Button("Open Downloads Folder") { NSWorkspace.shared.open(URL(fileURLWithPath: model.downloads.destination)) }
+            Button("Open Backups Folder") { model.organize.openBackups() }
         }
     }
 }

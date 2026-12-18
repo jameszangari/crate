@@ -20,7 +20,7 @@ def main():
     parser.add_argument('--tempo-min', type=float, default=85, help='Fold detected tempos into [N, 2N) BPM (default 85)')
     parser.add_argument('--no-verify', action='store_true', help='Skip checking released songs against the online catalog')
     parser.add_argument('--download', metavar='URL', nargs='+', help='Download links and name them “128 Am - Artist - Song”')
-    parser.add_argument('--format', choices=['mp3', 'mp4'], default='mp3', help='Download format (default mp3)')
+    parser.add_argument('--format', choices=['mp3', 'mp4', 'both'], default='mp3', help='Download format: mp3 audio, mp4 video, or both (default mp3)')
     parser.add_argument('--to', metavar='FOLDER', help='Download folder; defaults to ~/Downloads')
     arguments = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix='crate-') as temporary:

@@ -34,6 +34,15 @@ enum Updater {
 
     static func checkNow() { check(userInitiated: true) }
 
+    /// How release zips name this Mac's kind: <Name>-<version>-mac-arm64.zip or -mac-intel.zip.
+    private static var currentArchitecture: String {
+        #if arch(x86_64)
+        return "-mac-intel"
+        #else
+        return "-mac-arm64"
+        #endif
+    }
+
     // MARK: Checking
 
     private struct Release: Decodable {
@@ -75,7 +84,9 @@ enum Updater {
                     return
                 }
                 if !userInitiated && UserDefaults.standard.string(forKey: skippedKey) == latest { return }
-                guard let asset = release.assets.first(where: { $0.name.hasSuffix(".zip") }) else {
+                // A release can carry an Apple silicon and an Intel zip; take the one for this Mac, or its only zip.
+                let zips = release.assets.filter { $0.name.hasSuffix(".zip") }
+                guard let asset = zips.first(where: { $0.name.contains(currentArchitecture) }) ?? zips.first(where: { !$0.name.contains("-mac-") }) ?? (zips.count == 1 ? zips.first : nil) else {
                     log("release \(latest) has no zip")
                     if userInitiated { inform("Version \(latest) is out, but it has no download yet.") }
                     return

@@ -2,7 +2,8 @@
   "name": "crate",
   "private": true,
   "scripts": {
-    "build": ".venv/bin/python build.py && rm -rf 'Crate.app' && ditto 'build/Crate.app' 'Crate.app'",
-    "build:install": ".venv/bin/python build.py --install && rm -rf 'Crate.app' && ditto 'build/Crate.app' 'Crate.app'"
+    "build": ".venv/bin/python tools.py arm64 && .venv/bin/python build.py && rm -rf 'Crate.app' && ditto 'build/Crate.app' 'Crate.app'",
+    "build:install": ".venv/bin/python tools.py arm64 && .venv/bin/python build.py --install && rm -rf 'Crate.app' && ditto 'build/Crate.app' 'Crate.app'",
+    "build:intel": ".venv/bin/python tools.py x86_64 && .venv-x86_64/bin/python build.py"
   }
 }

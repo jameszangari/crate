@@ -1,5 +1,10 @@
-essentia==2.1b6.dev1389
+# Apple silicon (macOS 14+) gets current builds; Intel gets the last ones that run on macOS 12.
+essentia==2.1b6.dev1389; platform_machine == "arm64"
+essentia==2.1b6.dev1110; platform_machine == "x86_64"
 mutagen==1.48.1
-numpy==2.4.6
-onnxruntime==1.32.0
+numpy==2.4.6; platform_machine == "arm64"
+numpy==1.26.4; platform_machine == "x86_64"
+onnxruntime==1.32.0; platform_machine == "arm64"
+onnx==1.16.2; platform_machine == "x86_64"
+onnxruntime==1.19.2; platform_machine == "x86_64"
 yt-dlp[default]==2026.11.23

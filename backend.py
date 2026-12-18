@@ -1,6 +1,8 @@
 import argparse
 import concurrent.futures
+import contextlib
 import csv
+import fcntl
 import hashlib
 import importlib.metadata
 import json
@@ -35,6 +37,10 @@ from mutagen.oggopus import OggOpus
 from mutagen.oggvorbis import OggVorbis
 from mutagen.wave import WAVE
 
+import listen
+import recommend
+import vocals
+
 
 EXTENSIONS = {'.mp3', '.m4a', '.mp4', '.wav', '.wave', '.flac', '.aif', '.aiff', '.ogg', '.opus'}
 ID3_CONTAINERS = (MP3, WAVE, AIFF)
@@ -50,6 +56,8 @@ NOT_A_SONG = re.compile(r'type beat|\bbeat\b|instrumental|\bprod\b|karaoke|remix
 TITLE_NOISE = re.compile(r'\s*[(\[](?:official\s+)?(?:music\s+|lyric\s+|hd\s+|4k\s+)?(?:video|audio|visuali[sz]er|lyrics?|hd|4k|hq|(?:4k|hd) remaster(?:ed)?)(?:\s+video)?[)\]]', re.I)
 SUFFIX = re.compile(r'\s*\[(?:~?[A-G][#b]?m?|Unknown key|No key)\s*-\s*(?:~?\d+(?:\.\d+)?|Unknown)\s*BPM\]$', re.I)
 PREFIX = re.compile(r'^\d{2,3}(?:\.\d+)?\s+[A-G][#b]?m?\s+-\s+', re.I)
+# UVR names its output “1_<input name>_(Vocals)”, so a downloaded “140 Abm - Artist - Song” comes back with its key/BPM label behind an index.
+LABELS = re.compile(r'^(?:\d{1,3}_)?(?:\d{2,3}(?:\.\d+)?\s+[A-G][#b]?m?\s+-\s+)+', re.I)
 MINOR_KEYS = ['Abm', 'Ebm', 'Bbm', 'Fm', 'Cm', 'Gm', 'Dm', 'Am', 'Em', 'Bm', 'F#m', 'C#m']
 MAJOR_KEYS = ['B', 'F#', 'C#', 'Ab', 'Eb', 'Bb', 'F', 'C', 'G', 'D', 'A', 'E']
 ENHARMONIC = {'Db': 'C#', 'D#': 'Eb', 'Gb': 'F#', 'G#': 'Ab', 'A#': 'Bb', 'Cb': 'B', 'E#': 'F'}
@@ -125,8 +133,17 @@ def numeric_bpm(value):
         return None
 
 
+def strip_labels(name):
+    """Removes every key/BPM label Crate or UVR left on a name, however many times it was relabeled."""
+    previous = None
+    while previous != name:
+        previous = name
+        name = LABELS.sub('', SUFFIX.sub('', name)).rstrip()
+    return name
+
+
 def base_name(path):
-    return PREFIX.sub('', SUFFIX.sub('', Path(path).stem)).rstrip()
+    return strip_labels(Path(path).stem)
 
 
 def labels(path):
@@ -137,7 +154,7 @@ def labels(path):
     if generated:
         key = key_name(generated[1].lstrip('~'))
         bpm = numeric_bpm(generated[2].lstrip('~'))
-    prefixed = re.match(r'^(\d{2,3}(?:\.\d+)?)\s+([A-G][#b]?m?)\s+-\s+', name, re.I)
+    prefixed = re.match(r'^(?:\d{1,3}_)?(\d{2,3}(?:\.\d+)?)\s+([A-G][#b]?m?)\s+-\s+', name, re.I)
     if prefixed:
         bpm, key = numeric_bpm(prefixed[1]), key_name(prefixed[2])
     bpm_match = re.search(r'(\d{2,3}(?:\.\d+)?)\s*bpm\b|\bBPM\s*(\d{2,3}(?:\.\d+)?)', name, re.I)
@@ -325,28 +342,46 @@ def track_beats(audio):
     return np.array([group.mean() for group in groups]) / 50
 
 
+# Below this, beats drift too much (live drums, tape, speech) for one exact tempo to mean anything.
+STEADY = 0.5
+
+
+def exact_tempo(bpm):
+    """Two decimals, or the whole number when it is within measuring error: 142.38 stays, 139.99 is 140."""
+    return float(round(bpm)) if abs(bpm - round(bpm)) <= 0.05 else round(bpm, 2)
+
+
 def beat_tempo(audio):
-    """Tempo from the typical spacing of tracked beats, ignoring gaps and doubled beats."""
+    """Tempo from tracked beats, and how steadily they keep to it (0 to 1), or None.
+
+    The typical spacing gives a first value. The exact one is the grid that lines up with the most beats over the whole
+    song, which came within 0.03 BPM on 33 labeled beats and isn't thrown off by gaps or doubled beats."""
     beats = track_beats(algorithms.Resample(inputSampleRate=44100, outputSampleRate=22050)(audio))
     intervals = np.diff(beats)
     if len(intervals) < 8:
         return None
     median = np.median(intervals)
     steady = intervals[(intervals > median * 0.8) & (intervals < median * 1.2)]
-    return float(60 / steady.mean()) if len(steady) >= 8 else None
+    if len(steady) < 8:
+        return None
+    periods = steady.mean() * np.linspace(0.97, 1.03, 12001)
+    fits = np.array([abs(np.exp(2j * np.pi * beats / period).mean()) for period in periods])
+    best = int(fits.argmax())
+    return float(60 / (periods[best] if fits[best] >= STEADY else steady.mean())), float(fits[best])
 
 
 def detect_tempo(audio, duration, minimum):
     detected, ticks, confidence, estimates, intervals = algorithms.RhythmExtractor2013(method='multifeature')(audio)
-    tracked = None
+    tracked = steady = None
     if duration >= 60:
         # Beat This! scored 76% exact on labeled songs against 61% for Essentia; Essentia stays for loops, where it is slightly better.
         try:
-            tracked = beat_tempo(audio)
+            tracked, steady = beat_tempo(audio) or (None, None)
         except Exception as error:
             print(f'Beat tracker unavailable: {error}', file=sys.stderr, flush=True)
     if tracked:
-        bpm = float(round(fold_tempo(tracked, minimum)))
+        # An upload can be slightly faster or slower than the release, so a steady tempo keeps its decimals.
+        bpm = fold_tempo(exact_tempo(tracked), minimum) if steady >= STEADY else float(round(fold_tempo(tracked, minimum)))
         alternate = float(detected)
     else:
         if detected <= 0:
@@ -357,9 +392,11 @@ def detect_tempo(audio, duration, minimum):
     warnings = []
     if alternate > 0 and min(abs(math.log(alternate * multiple / bpm)) for multiple in (0.5, 1, 2)) > 0.045:
         warnings.append('Tempo algorithms disagree')
+    if tracked and steady < STEADY:
+        warnings.append('Tempo drifts, so the BPM is an average')
     if not tracked and confidence < 1.2:
         warnings.append('Low beat-tracking confidence')
-    return bpm, warnings, {'rhythm_bpm': float(detected), 'rhythm_confidence': float(confidence), 'alternate_bpm': alternate, 'tracked_bpm': tracked}
+    return bpm, warnings, {'rhythm_bpm': float(detected), 'rhythm_confidence': float(confidence), 'alternate_bpm': alternate, 'tracked_bpm': tracked, 'tempo_steadiness': steady}
 
 
 def analyze(record, force, tempo_minimum=85):
@@ -402,6 +439,53 @@ def analyze(record, force, tempo_minimum=85):
     return result
 
 
+def measure_download(record, tempo_minimum):
+    """Key and BPM of a downloaded file. The BPM comes from its own audio, since an upload can run at another speed than
+    the title or any website says. A BPM in the title only settles half or double time, or stands in when the audio
+    can't give a dependable tempo."""
+    titled = record['filename_bpm']
+    record = analyze({**record, 'existing_bpm': None, 'filename_bpm': None}, False, tempo_minimum)
+    if not titled or record['effect']:
+        return record
+    measured = record.get('bpm')
+    octave = min((measured * multiple for multiple in (0.5, 1, 2)), key=lambda value: abs(math.log(value / titled))) if measured else None
+    if octave and abs(math.log(octave / titled)) < 0.06:
+        record['bpm'] = round(octave, 2)
+    elif not measured or record['duration'] < 60:
+        record.update(bpm=titled, bpm_source='video title')
+    else:
+        record['warnings'] = sorted(set([*record['warnings'], f'The title says {titled:g} BPM but the audio measures {measured:g}']))
+    return record
+
+
+# Raise this whenever key or tempo detection changes, so songs measured the old way are listened to again.
+MEASURING = 1
+
+
+def remembered_measurement(video, record, tempo_minimum, on_scan):
+    """measure_download, run once per online video: downloading the same one again reuses what its audio measured.
+    Only Crate's own measurements are kept, never key or BPM a website or the AI reported."""
+    source = {'method': MEASURING, 'tempo_minimum': tempo_minimum, **{name: record[name] for name in ('base_name', 'filename_bpm', 'filename_key', 'existing_key')}}
+    memory = None
+    if video.get('id') and video.get('extractor_key'):
+        memory = SUPPORT / 'Measured' / (re.sub(r'[^\w-]', '_', f"{video['extractor_key']}-{video['id']}")[:150] + '.json')
+        try:
+            saved = json.loads(memory.read_text())
+            # MP3 and MP4 copies differ by a few hundredths of a second; more means the video itself was changed.
+            if saved['source'] == source and abs(saved['duration'] - record['duration']) < 0.5:
+                return {**record, **saved['measured']}
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    on_scan()
+    result = measure_download(record, tempo_minimum)
+    if memory:
+        try:
+            save_json(memory, {'source': source, 'duration': record['duration'], 'measured': {name: value for name, value in result.items() if name not in record or record[name] != value}})
+        except (OSError, TypeError, ValueError) as error:
+            print(f'Could not remember the measurement: {error}', file=sys.stderr, flush=True)
+    return result
+
+
 def safe_component(value):
     return re.sub(r'\s+', ' ', re.sub(r'[/\x00-\x1f:]', ' - ', str(value))).strip(' .')
 
@@ -413,7 +497,13 @@ def track_identity(record):
     name = re.sub(r'[_ ]*\(Vocals\)$|[_ ]vocals$', '', name, flags=re.I)
     artist, separator, title = re.sub(r'(?<=\S)-\s+', ' - ', name).partition(' - ')
     tagged_artist = record.get('existing_artist', '').strip()
-    tagged_title = record.get('existing_title', '').strip()
+    video_title = bool(TITLE_NOISE.search(record.get('existing_title', '')))
+    tagged_title = strip_labels(TITLE_NOISE.sub('', record.get('existing_title', '')).strip())
+    # yt-dlp tags a video's channel as artist and its whole title, “Artist - Song (Official Video)”, as title.
+    # When the title is a video's, or starts with the artist the filename or tag names, the title's own artist wins over the channel.
+    named, _, song = tagged_title.partition(' - ')
+    if song and (video_title or named.casefold() in {artist.strip().casefold() if separator else '', tagged_artist.casefold()}):
+        tagged_artist, tagged_title = named, song
     artist = tagged_artist or (artist if separator else 'Unknown Artist')
     title = tagged_title or (title if separator else name)
     title = re.sub(r'\s*\((?:Vocals|Instrumental|Version \d+)\)', '', title, flags=re.I)
@@ -538,6 +628,80 @@ def cancelled(path):
         raise Cancelled('Cancelled; no uncommitted changes were applied')
 
 
+def same_file(first, second):
+    try:
+        return os.path.samefile(first, second)
+    except OSError:
+        return False
+
+
+def free_path(target):
+    """target, or “name (2)” and onward if something else is already there."""
+    candidate, number = Path(target), 2
+    while candidate.exists():
+        candidate = Path(target).with_name(f'{Path(target).stem} ({number}){Path(target).suffix}')
+        number += 1
+    return candidate
+
+
+def file_song(files, artist, title, key, bpm, root, provenance):
+    """Moves a song and its acapella into “<BPM key> - Artist - Title/” under root, tagging each, and
+    removes the song folder they came from once it is empty. files: [(path, is_vocals)]. Returns the new paths."""
+    root = Path(root).expanduser().resolve()
+    placed = []
+    for path, vocal in files:
+        path = Path(path)
+        record = {'source': str(path), 'grouped': True, 'group_root': str(root), 'artist': safe_component(artist), 'title': safe_component(title), 'key': key, 'bpm': bpm, 'vocal': vocal, 'track_variant': False, 'version': 1, 'warnings': [], 'bpm_source': 'audio estimate', 'key_source': 'audio estimate', **provenance}
+        target = destination(record, False)
+        while target.exists() and not same_file(target, path) or str(target).casefold() in {str(other).casefold() for other in placed}:
+            record['version'] += 1
+            target = destination(record, False)
+        write_tags(path, record)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if str(target) != str(path):
+            if same_file(target, path):
+                os.rename(path, target)
+            else:
+                shutil.move(path, target)
+        placed.append(target)
+    for path, _ in files:
+        parent = Path(path).parent
+        # Only a song folder Crate named, never the folder the user keeps songs in.
+        if parent != root and PREFIX.match(parent.name) and all(placed_path.parent != parent for placed_path in placed):
+            (parent / '.DS_Store').unlink(missing_ok=True)
+            try:
+                parent.rmdir()
+            except OSError:
+                pass
+    return placed
+
+
+@contextlib.contextmanager
+def one_at_a_time(cancel):
+    """Makes one acapella at a time across downloads, so two don't fight over the graphics chip."""
+    SUPPORT.mkdir(parents=True, exist_ok=True)
+    with (SUPPORT / 'acapella.lock').open('w') as lock:
+        waiting = False
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if not waiting:
+                    emit('download_progress', phase='Waiting for the other acapella to finish', fraction=None, step='acapella')
+                    waiting = True
+                cancelled(cancel)
+                time.sleep(0.5)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def acapella_progress(phase, done, total):
+    emit('download_progress', phase=phase, fraction=done / total if total else None, step='acapella')
+
+
 def scan(arguments):
     request = json.loads(Path(arguments.request).read_text())
     found = discover(request['paths'])
@@ -643,9 +807,12 @@ def scan(arguments):
             if leader and leader is not record:
                 record['catalog'] = leader['catalog']
                 record['warnings'] = sorted(set([*record['warnings'], *(warning for warning in leader['warnings'] if warning.startswith('Catalog'))]))
+    with_vocals = {record['group_id'] for record in output if record.get('grouped') and record['vocal']}
     for record in output:
         record['new_name'] = proposed_name(record)
         record['destination'] = str(destination(record, bool(request.get('organize', False))))
+        # Songs only: a mix can get an acapella unless its song already has one in this batch.
+        record['acapella'] = None if not record.get('grouped') or record['vocal'] else 'has' if record['group_id'] in with_vocals else None if record.get('track_variant') else 'can'
     plan = {'schema': 2, 'created': time.time(), 'request': request, 'records': output, 'errors': errors}
     save_json(arguments.plan, plan)
     emit('scanned', plan=arguments.plan, count=len(output), errors=len(errors))
@@ -657,8 +824,8 @@ def write_tags(path, record):
         media.add_tags()
     provenance = json.dumps({'bpm_source': record['bpm_source'], 'key_source': record['key_source'], 'warnings': record['warnings'], **({'catalog': record['catalog']} if record.get('catalog', {}).get('match') else {})})
     bpm, key = record.get('bpm'), record.get('key')
-    if record.get('grouped'):
-        title = track_title(record)
+    if record.get('grouped') or record.get('tag_identity'):
+        title = track_title(record) if record.get('grouped') else record['title']
         if isinstance(media, MP4):
             media.tags['\xa9ART'], media.tags['\xa9nam'] = [record['artist']], [title]
         elif isinstance(media, ID3_CONTAINERS):
@@ -850,7 +1017,8 @@ def apply(arguments):
         save_json(SUPPORT / 'last-run.json', {'manifest': str(manifest_path)})
         write_report(job, {**plan, 'records': selected})
         save_json(job / 'skipped.json', skipped)
-        emit('applied', count=len(selected), skipped=[record['id'] for record in skipped], backup=str(job), manifest=str(manifest_path), report=str(job / 'results.csv'))
+        made, failed = make_acapellas(arguments, request, operations, targets, manifest, manifest_path)
+        emit('applied', count=len(selected), skipped=[record['id'] for record in skipped], backup=str(job), manifest=str(manifest_path), report=str(job / 'results.csv'), acapellas=made, acapella_errors=failed)
     except BaseException:
         failures = []
         for operation in reversed(touched):
@@ -872,6 +1040,45 @@ def apply(arguments):
         shutil.rmtree(job / 'staging', ignore_errors=True)
 
 
+def make_acapellas(arguments, request, operations, targets, manifest, manifest_path):
+    """After a completed apply, writes an acapella beside each song Organize was asked to make one for.
+    The organizing already stands; a failed acapella is reported, not rolled back. Undo deletes these files."""
+    wanted = set(request.get('acapella_ids') or [])
+    jobs = [operation for operation in operations if operation['record'] and operation['record']['id'] in wanted and operation.get('committed')]
+    if not jobs:
+        return 0, []
+    model = vocals.find_model(SUPPORT)
+    if model is None:
+        return 0, ['The vocal remover isn’t installed, so no acapellas were made.']
+    created = manifest.setdefault('acapellas', [])
+    failed = []
+    for index, operation in enumerate(jobs, 1):
+        record, mix = operation['record'], Path(operation['destination'])
+        vocal_record = {**record, 'vocal': True, 'version': 1, 'source': str(Path(record['source']).with_suffix('.mp3'))}
+        if record.get('grouped'):
+            target = destination(vocal_record, False)
+            while target.exists() or str(target).casefold() in targets:
+                vocal_record['version'] += 1
+                target = destination(vocal_record, False)
+        else:
+            target = free_path(mix.with_name(f'{mix.stem} (Vocals).mp3'))
+        label = f'Making acapella {index} of {len(jobs)}: {mix.stem}'
+        try:
+            with one_at_a_time(arguments.cancel):
+                vocals.make_acapella(mix, target, model, tool('ffmpeg'), progress=lambda done, total: emit('progress', message=label, completed=index - 1 + done / total, total=len(jobs)), cancelled=lambda: cancelled(arguments.cancel))
+            write_tags(target, vocal_record)
+            created.append({'path': str(target), 'sha256': checksum(target)})
+            save_json(manifest_path, manifest)
+        except Cancelled:
+            target.unlink(missing_ok=True)
+            failed.append('Stopped before making the remaining acapellas.')
+            break
+        except Exception as error:
+            target.unlink(missing_ok=True)
+            failed.append(f'{mix.name}: {error}')
+    return len(jobs) - len(failed), failed
+
+
 def undo(arguments):
     manifest_path = Path(arguments.manifest)
     manifest = json.loads(manifest_path.read_text())
@@ -885,6 +1092,11 @@ def undo(arguments):
             raise RuntimeError(f'File changed since this run; undo stopped to protect your work: {target}')
         if source != target and source.exists():
             raise RuntimeError(f'The original name is now occupied; no files changed: {source}')
+    for made in manifest.get('acapellas', []):
+        if Path(made['path']).exists() and checksum(made['path']) != made['sha256']:
+            raise RuntimeError(f"Acapella changed since this run; undo stopped to protect your work: {made['path']}")
+    for made in manifest.get('acapellas', []):
+        Path(made['path']).unlink(missing_ok=True)
     for index, operation in enumerate(reversed(manifest['operations']), 1):
         source, target = Path(operation['source']), Path(operation['destination'])
         source.parent.mkdir(parents=True, exist_ok=True)
@@ -942,6 +1154,70 @@ def fetch(url, timeout, headers=None, data=None):
 
 def simplified(value):
     return ''.join(character for character in unicodedata.normalize('NFKD', value).casefold() if character.isalnum())
+
+
+# Other versions of a song that a search for the song itself shouldn't land on, unless the song's name asks for one.
+OTHER_VERSION = re.compile(r'slowed|sped|reverb|nightcore|\bcover\b|karaoke|instrumental|acapella|a cappella|\b8d\b|1 hour|remix|\blive\b|\bclean\b|radio edit|tribute|originally performed|lyrics?\b', re.I)
+FEATURING = re.compile(r'\s*[(\[](?:feat|ft|with)\.?\s[^)\]]*[)\]]|\s+(?:feat|ft)\.?\s.*$', re.I)
+# YouTube Music's “Songs” filter: album tracks only, no music videos.
+MUSIC_SONGS = 'EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D'
+
+
+def song_title(value):
+    """A song's title for comparing: without featured artists, and with “&” read as “and”."""
+    return simplified(FEATURING.sub('', value).replace('&', ' and '))
+
+
+def music_search(query, timeout=15):
+    """Songs on YouTube Music for a search: the album audio rather than music videos, each with its explicit mark."""
+    body = {'context': {'client': {'clientName': 'WEB_REMIX', 'clientVersion': '1.20241211.01.00', 'hl': 'en', 'gl': 'US'}}, 'query': query, 'params': MUSIC_SONGS}
+    headers = {'Content-Type': 'application/json', 'Origin': 'https://music.youtube.com', 'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15'}
+    data = json.loads(fetch('https://music.youtube.com/youtubei/v1/search?prettyPrint=false', timeout, headers, json.dumps(body).encode()))
+    songs = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            item = value.get('musicResponsiveListItemRenderer')
+            if item is not None:
+                video = (item.get('playlistItemData') or {}).get('videoId')
+                columns = [''.join(run.get('text', '') for run in column.get('musicResponsiveListItemFlexColumnRenderer', {}).get('text', {}).get('runs', [])) for column in item.get('flexColumns', [])]
+                details = columns[1].split(' • ') if len(columns) > 1 else []
+                if video and columns and len(details) >= 2:
+                    minutes, _, seconds = details[-1].rpartition(':')
+                    songs.append({'id': video, 'title': columns[0], 'artists': details[0], 'album': details[1] if len(details) > 2 else None,
+                                  'duration': int(minutes or 0) * 60 + int(seconds) if seconds.isdigit() and (minutes or '0').isdigit() else None,
+                                  'explicit': 'MUSIC_EXPLICIT_BADGE' in json.dumps(item.get('badges') or [])})
+                return
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+
+    walk(data)
+    return songs
+
+
+def find_song(artist, song, query=None):
+    """The song itself on YouTube Music, explicit when there is an explicit version, or None. Title and artist must
+    match, so a remix, cover or another artist's song with the same name doesn't count."""
+    title = song_title(song)
+    lead = simplified(re.split(r'\s*(?:,|&|\bx\b|\bfeat\.?|\bft\.?|\band\b)\s*', artist, flags=re.I)[0])
+    wanted = OTHER_VERSION.search(song)
+    found = [item for item in music_search(query or f'{artist} {song}')
+             if song_title(item['title']) == title and (wanted or not OTHER_VERSION.search(item['title']))
+             and lead and (lead in simplified(item['artists']) or simplified(item['artists']) in simplified(artist))]
+    # YouTube Music's own order otherwise, so the album version stays ahead of a compilation's.
+    return min(found, key=lambda item: not item['explicit']) if found else None
+
+
+def top_song(query):
+    """For a bare search: YouTube Music's top song, or its explicit version when it has one, or None."""
+    songs = [item for item in music_search(query) if not OTHER_VERSION.search(item['title'])]
+    if not songs:
+        return None
+    same = [item for item in songs if song_title(item['title']) == song_title(songs[0]['title']) and item['artists'] == songs[0]['artists']]
+    return min(same, key=lambda item: not item['explicit'])
 
 
 def catalog_lookup(artist, title, duration):
@@ -1005,10 +1281,12 @@ def verify(record):
     tempo = None
     if record.get('bpm'):
         ratio = min(abs(math.log(found['bpm'] * multiple / record['bpm'])) for multiple in (0.5, 1, 2))
-        tempo = 'same' if ratio < 0.02 else 'different'
+        # A steady tempo measured from the file is exact, so a small gap means this is a faster or slower version of the song.
+        exact = record.get('bpm_source') == 'audio estimate' and (record.get('tempo_steadiness') or 0) >= STEADY
+        tempo = 'same' if ratio < (0.006 if exact else 0.02) else 'version' if exact and ratio < 0.12 else 'different'
     key = key_relation(record.get('key'), found['key'])
     found['tempo_match'], found['key_match'] = tempo, key
-    found['status'] = 'verified' if tempo != 'different' and key in ('same', 'relative', None) and (tempo or key) else 'tempo verified' if tempo == 'same' else 'differs'
+    found['status'] = 'verified' if tempo not in ('different', 'version') and key in ('same', 'relative', None) and (tempo or key) else 'tempo verified' if tempo == 'same' else 'other version' if tempo == 'version' else 'differs'
     record['catalog'] = found
     if tempo == 'different':
         record['warnings'] = sorted(set([*record['warnings'], f"Catalog tempo differs: {found['bpm']:g} BPM for {found['match']}"]))
@@ -1040,6 +1318,68 @@ def analyze_beat(arguments):
     emit('beat', path=str(path), title=record['base_name'], key=record.get('key'), bpm=record.get('bpm'), warnings=record['warnings'])
 
 
+def study_beat(arguments):
+    """Recommend's look at a beat: key and BPM as Match measured them, then a listening report and two pictures
+    for the AI, kept in a folder of their own so past beats reopen without studying them again."""
+    request = json.loads(Path(arguments.request).read_text())
+    path = Path(request['path'])
+    emit('progress', message='Measuring key and tempo', step=0)
+    try:
+        details = inspect(path)
+    except Exception:
+        details = probe(path)
+    record = {'id': str(uuid.uuid4()), 'source': str(path), 'root': str(path.parent), 'base_name': base_name(path), **details}
+    record['filename_bpm'], record['filename_key'] = labels(path)
+    record.update(classify(record))
+    record['vocal'] = False
+    record = analyze(record, False, float(request.get('tempo_minimum') or 85))
+    cancelled(arguments.cancel)
+    emit('progress', message='Listening for the groove', step=1)
+    duration = min(record['duration'], 360)
+    audio = decode(path, 0, duration)
+    if len(audio) < 44100 * 5:
+        raise RuntimeError('This beat is too short to study. Use at least a few bars.')
+    try:
+        beats = track_beats(algorithms.Resample(inputSampleRate=44100, outputSampleRate=22050)(audio))
+    except Exception as error:
+        print(f'Beat tracker unavailable: {error}', file=sys.stderr, flush=True)
+        beats = None
+    cancelled(arguments.cancel)
+    folder = Path(request['folder'])
+    folder.mkdir(parents=True, exist_ok=True)
+    strength = record.get('key_strength')
+    if strength is None and record.get('key'):
+        strength = detect_key(audio)[1]
+    study = listen.study(audio, duration, record.get('bpm') or 0, record.get('key'), strength, beats, detect_key, folder)
+    (folder / 'beat-report.txt').write_text(study['report'])
+    emit('studied', path=str(path), title=record['base_name'], key=record.get('key'), bpm=record.get('bpm'), duration=record['duration'],
+         warnings=record['warnings'], key_source=record['key_source'], bpm_source=record['bpm_source'], **study)
+
+
+def recommend_operation(arguments):
+    recommend.run(sys.modules[__name__], arguments)
+
+
+def find_links(arguments):
+    recommend.find_links(sys.modules[__name__], arguments)
+
+
+def ai_status(arguments):
+    emit('ai', tools=recommend.status())
+
+
+def ai_usage(arguments):
+    # An empty folder to run in, so neither tool picks up a project's settings.
+    with tempfile.TemporaryDirectory() as folder:
+        emit('ai_usage', usage=recommend.usage(folder))
+
+
+def ai_sign_in(arguments):
+    request = json.loads(Path(arguments.request).read_text())
+    recommend.sign_in(request['tool'], Path(arguments.request).parent)
+    emit('signing_in', tool=request['tool'])
+
+
 def audio_features(ids, cancel, progress=None):
     """Spotify-style key and tempo by Spotify track ID from ReccoBeats, cached since a release's values don't change.
 
@@ -1064,6 +1404,8 @@ def audio_features(ids, cancel, progress=None):
 
 EMBED_LIMIT = 100
 SPOTIFY_LINK = re.compile(r'(?:open\.spotify\.com/(?:intl-[a-z-]+/)?|spotify:)(track|album|playlist)[/:]([A-Za-z0-9]{22})', re.I)
+ARTIST_LINK = re.compile(r'(?:open\.spotify\.com/(?:intl-[a-z-]+/)?|spotify:)artist[/:]([A-Za-z0-9]{22})', re.I)
+ARTIST_LIMIT = 5
 
 
 def spotify_source(kind, identifier):
@@ -1072,6 +1414,8 @@ def spotify_source(kind, identifier):
     found = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', page, re.S)
     entity = found and ((json.loads(found[1])['props']['pageProps'].get('state') or {}).get('data') or {}).get('entity')
     if not entity:
+        if kind == 'artist':
+            raise RuntimeError('Spotify couldn’t find that artist.')
         raise RuntimeError('Spotify couldn’t open that playlist. Check that it’s public, not private.' if kind == 'playlist' else f'Spotify couldn’t find that {"song" if kind == "track" else kind}.')
     name = entity.get('name') or entity.get('title') or 'Untitled'
     images = (entity.get('coverArt') or {}).get('sources') or (entity.get('visualIdentity') or {}).get('image') or []
@@ -1087,6 +1431,9 @@ def spotify_source(kind, identifier):
             # Artists are joined with a comma and a no-break space, so names like “Tyler, The Creator” survive the split.
             artists = [artist.strip() for artist in (item.get('subtitle') or '').split(',\xa0') if artist.strip()]
             tracks.setdefault(track, {'id': track, 'name': item.get('title') or 'Unknown song', 'artists': artists, 'duration': (item.get('duration') or 0) / 1000, 'image': image if kind == 'album' else None, 'sources': [name]})
+    if kind == 'artist':
+        # An artist's embed page lists their ten most-played songs, including ones they're featured on.
+        return {'kind': 'artist', 'id': identifier, 'name': name, 'image': image, 'tracks': list(tracks.values())[:10]}
     return {'kind': kind, 'id': identifier, 'name': name, 'subtitle': entity.get('subtitle') if kind == 'album' else None, 'image': image, 'limited': len(entity.get('trackList') or []) >= EMBED_LIMIT, 'tracks': list(tracks.values())}
 
 
@@ -1108,6 +1455,45 @@ def spotify_lookup(arguments):
                 raise
             failed.append(str(error))
     emit('lookup', sources=sources, failed=failed)
+
+
+def artist_search(arguments):
+    """Spotify artists for a typed name or a pasted artist link, each with a photo and their ten most-played songs.
+
+    The name search goes through ReccoBeats, which returns look-alikes ("Mos Def" twice, "feat. Mos Def"), so exact names
+    come first and every candidate's own page is read, letting the producer tell them apart by their best-known songs."""
+    text = json.loads(Path(arguments.request).read_text())['text'].strip()
+    linked = ARTIST_LINK.findall(text)
+    if linked:
+        ids = list(dict.fromkeys(linked))[:ARTIST_LIMIT]
+    else:
+        if not text:
+            raise RuntimeError('Type an artist’s name.')
+        emit('progress', message='Searching…')
+        found = json.loads(fetch(CATALOG + 'artist/search?' + urllib.parse.urlencode({'searchText': text, 'size': 15}), 20)).get('content') or []
+        wanted = simplified(text)
+        candidates = []
+        for item in found:
+            identifier = (item.get('href') or '').rstrip('/').rsplit('/', 1)[-1]
+            if len(identifier) == 22 and identifier not in [c[1] for c in candidates]:
+                name = simplified(item.get('name') or '')
+                candidates.append((0 if name == wanted else 1 if name.startswith(wanted) else 2, identifier))
+        ids = [identifier for _, identifier in sorted(candidates, key=lambda item: item[0])][:6]
+    cancelled(arguments.cancel)
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        pages = list(pool.map(lambda identifier: _try(lambda: spotify_source('artist', identifier)), ids))
+    # A look-alike with no songs of its own is noise.
+    artists = [page for page in pages if page and page['tracks']]
+    if not artists:
+        raise RuntimeError(f'Couldn’t find “{text}” on Spotify. Check the spelling, or paste the artist’s Spotify link (Share ▸ Copy Link).')
+    emit('artists', artists=artists)
+
+
+def _try(action):
+    try:
+        return action()
+    except (RuntimeError, urllib.error.URLError, OSError, ValueError, KeyError):
+        return None
 
 
 def spotify_features(arguments):
@@ -1164,15 +1550,14 @@ def fit_distance(feature, beat_key, beat_bpm):
     return tempo + 0.05 * min((target - pitch) % 12, (pitch - target) % 12)
 
 
-def spotify_discover(arguments):
-    """Songs in the beat's key and tempo, starting from the beat alone.
+def discover_tracks(genres, beat_key, beat_bpm, cancel, report):
+    """Songs in the beat's key and tempo, starting from the beat alone, with how many were checked.
 
     Crate reads popular public playlists in the chosen genres and keeps the songs that fit the beat. Those closest to it
     seed ReccoBeats recommendations aimed at the beat's key and relative, at its tempo and half/double, which only land
-    near the target, so Crate keeps the ones that actually fit."""
-    request = json.loads(Path(arguments.request).read_text())
-    beat_key, beat_bpm = key_name(request.get('key')), request.get('bpm')
-    genres = [genre for genre in request.get('genres') or GENRE_PLAYLISTS if genre in GENRE_PLAYLISTS] or list(GENRE_PLAYLISTS)
+    near the target, so Crate keeps the ones that actually fit. report(message, done, total) shows progress."""
+    beat_key = key_name(beat_key)
+    genres = [genre for genre in genres or GENRE_PLAYLISTS if genre in GENRE_PLAYLISTS] or list(GENRE_PLAYLISTS)
     playlists = [playlist for genre in genres for playlist in GENRE_PLAYLISTS[genre]]
     steps = len(playlists) + 3
     candidates, seen = {}, set()
@@ -1185,8 +1570,8 @@ def spotify_discover(arguments):
             candidates[track] = {'id': track, 'name': name, 'artists': artists, 'duration': duration, 'via': source}
 
     for index, playlist in enumerate(playlists, 1):
-        cancelled(arguments.cancel)
-        emit('progress', message=f'Reading {", ".join(genres)} playlists ({index} of {len(playlists)})…', completed=index - 1, total=steps)
+        cancelled(cancel)
+        report(f'Reading {", ".join(genres)} playlists ({index} of {len(playlists)})…', index - 1, steps)
         try:
             source = spotify_source('playlist', playlist)
         except (RuntimeError, urllib.error.URLError) as error:
@@ -1194,8 +1579,8 @@ def spotify_discover(arguments):
             continue
         for track in source['tracks']:
             collect(track['id'], track['name'], track['artists'], track['duration'], source['name'])
-    emit('progress', message='Checking key and tempo of popular songs…', completed=len(playlists), total=steps)
-    features = audio_features(list(candidates), arguments.cancel)
+    report('Checking key and tempo of popular songs…', len(playlists), steps)
+    features = audio_features(list(candidates), cancel)
     pool = sorted((track for track in candidates if track in features), key=lambda track: fit_distance(features[track], beat_key, beat_bpm))
     # The closest popular songs seed recommendations, in two groups of five for variety.
     seed_groups = [pool[:5], pool[5:10]]
@@ -1206,8 +1591,8 @@ def spotify_discover(arguments):
     tempos = [beat_bpm] + [tempo for tempo in (beat_bpm / 2, beat_bpm * 2) if 60 <= tempo <= 200] if beat_bpm else [None]
     searches = [(seeds, key, tempo) for seeds in seed_groups if seeds for key in keys for tempo in tempos]
     for index, (seeds, key, tempo) in enumerate(searches, 1):
-        cancelled(arguments.cancel)
-        emit('progress', message=f'Finding similar songs ({index} of {len(searches)})…', completed=len(playlists) + index / len(searches), total=steps)
+        cancelled(cancel)
+        report(f'Finding similar songs ({index} of {len(searches)})…', len(playlists) + index / len(searches), steps)
         query_string = {'size': 100, 'seeds': ','.join(seeds)}
         if key:
             query_string.update(key=key[0], mode=key[1])
@@ -1220,14 +1605,22 @@ def spotify_discover(arguments):
             continue
         for hit in hits:
             collect(hit['href'].rsplit('/', 1)[-1], hit['trackTitle'], [artist['name'] for artist in hit['artists']], (hit.get('durationMs') or 0) / 1000, 'Similar song')
-    features = audio_features(list(candidates), arguments.cancel, lambda done, total: emit('progress', message=f'Checking key and tempo: {done} of {total} songs', completed=len(playlists) + 2 + done / total, total=steps))
-    name = 'For your beat'
+    features = audio_features(list(candidates), cancel, lambda done, total: report(f'Checking key and tempo: {done} of {total} songs', len(playlists) + 2 + done / total, steps))
     # Each song says where it came from: a genre playlist it's on, or a recommendation.
-    tracks = [{**{key: value for key, value in entry.items() if key != 'via'}, **features[track], 'looked_up': True, 'sources': [name, entry['via']]}
-              for track, entry in candidates.items() if track in features and key_fits(features[track]['key'], beat_key) and tempo_fits(features[track]['bpm'], beat_bpm)]
+    tracks = [{**entry, **features[track]} for track, entry in candidates.items() if track in features and key_fits(features[track]['key'], beat_key) and tempo_fits(features[track]['bpm'], beat_bpm)]
+    return tracks, len(candidates)
+
+
+def spotify_discover(arguments):
+    request = json.loads(Path(arguments.request).read_text())
+    beat_key, beat_bpm = key_name(request.get('key')), request.get('bpm')
+    genres = [genre for genre in request.get('genres') or GENRE_PLAYLISTS if genre in GENRE_PLAYLISTS] or list(GENRE_PLAYLISTS)
+    found, checked = discover_tracks(genres, beat_key, beat_bpm, arguments.cancel, lambda message, done, total: emit('progress', message=message, completed=done, total=total))
+    name = 'For your beat'
+    tracks = [{**{key: value for key, value in entry.items() if key != 'via'}, 'looked_up': True, 'sources': [name, entry['via']]} for entry in found]
     label = ' · '.join(part for part in (beat_key, f'{beat_bpm:g} BPM' if beat_bpm else None) if part)
     source = {'kind': 'discover', 'id': 'discover-beat', 'name': name, 'subtitle': ', '.join(genres), 'image': None, 'limited': False, 'genres': genres,
-              'beat': {'key': beat_key, 'bpm': beat_bpm}, 'label': label, 'checked': len(candidates), 'updated': time.time(), 'tracks': tracks}
+              'beat': {'key': beat_key, 'bpm': beat_bpm}, 'label': label, 'checked': checked, 'updated': time.time(), 'tracks': tracks}
     emit('lookup', sources=[source], failed=[])
 
 
@@ -1333,15 +1726,19 @@ def download(arguments):
     signal.signal(signal.SIGTERM, stop)
     request = json.loads(Path(arguments.request).read_text())
     yt_dlp = load_downloader()
-    video = request.get('format') == 'mp4'
+    both = request.get('format') == 'both'
+    video = request.get('format') == 'mp4' or both
     output = Path(request.get('output_directory') or Path.home() / 'Downloads').expanduser().resolve()
     output.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix='.crate-download-', dir=output))
     options = ['--no-playlist', '--embed-metadata', '--embed-thumbnail', '--ffmpeg-location', str(Path(tool('ffmpeg')).parent), '--paths', str(work), '--output', '%(id)s.%(ext)s']
     if video:
-        options += ['--format', 'bv*[vcodec^=avc1]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b', '--merge-output-format', 'mp4', '--remux-video', 'mp4']
-    else:
-        options += ['--extract-audio', '--audio-format', 'mp3', '--audio-quality', '320K']
+        options += ['--format', 'bv*[vcodec^=avc1]+ba[ext=m4a]/bv*[ext=mp4]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b', '--merge-output-format', 'mp4']
+        # With Both, a remux would run after the audio is extracted and turn the MP3 back into a video.
+        options += [] if both else ['--remux-video', 'mp4']
+    if not video or both:
+        # Both: the MP3 is made from the downloaded video, which is kept.
+        options += ['--extract-audio', '--audio-format', 'mp3', '--audio-quality', '320K'] + (['--keep-video'] if both else [])
     if request.get('cookies_browser'):
         options += ['--cookies-from-browser', request['cookies_browser']]
     log = DownloadLog()
@@ -1383,7 +1780,16 @@ def download(arguments):
         try:
             url = request['url']
             if url.startswith('ytsearch'):
-                # Match queues acapella searches; a search result is a playlist that yields no files, so take its top video.
+                # Recommend sends a search when it couldn't find the song. Try YouTube Music's songs first, for the album
+                # audio rather than a music video; a search result is a playlist that yields no files, so take its top video.
+                try:
+                    song = top_song(url.partition(':')[2])
+                except Exception as error:
+                    print(f'YouTube Music search failed: {error}', flush=True, file=sys.stderr)
+                    song = None
+                if song:
+                    url = 'https://www.youtube.com/watch?v=' + song['id']
+            if url.startswith('ytsearch'):
                 with yt_dlp.YoutubeDL(params) as client:
                     top = next(iter(client.extract_info(url, download=False, process=False).get('entries') or []), None)
                 if not top:
@@ -1405,30 +1811,95 @@ def download(arguments):
             raise RuntimeError('The download finished without producing a file')
         for index, (path, entry) in enumerate(files, 1):
             cancelled(arguments.cancel)
-            emit('download_progress', phase='Detecting key and BPM' + (f' ({index}/{len(files)})' if len(files) > 1 else ''), fraction=None)
             title = clean_title(entry)
             record = {'id': str(uuid.uuid4()), 'source': str(path), 'root': str(work), 'base_name': title, **inspect(path)}
             record['filename_bpm'], record['filename_key'] = labels(Path(title + path.suffix))
             record.update(classify(record))
-            record = analyze(record, False, float(request.get('tempo_minimum') or 85))
+            record = remembered_measurement(entry, record, float(request.get('tempo_minimum') or 85),
+                                            lambda: emit('download_progress', phase='Detecting key and BPM' + (f' ({index}/{len(files)})' if len(files) > 1 else ''), fraction=None))
             artists = entry.get('artists') or ([entry['artist']] if entry.get('artist') else [])
+            if artists and entry.get('track'):
+                record.update(artist=', '.join(artists), title=entry['track'])
+            else:
+                artist, separator, song = title.partition(' - ')
+                record.update(artist=artist if separator else '', title=song if separator else title)
+            # Tag the song's own artist and title, not the channel and video title, so Organize names its folder from them.
+            record['tag_identity'] = bool(record['artist'])
             if request.get('verify', True):
                 emit('download_progress', phase='Checking the catalog', fraction=None)
-                if artists and entry.get('track'):
-                    record.update(artist=', '.join(artists), title=entry['track'])
-                else:
-                    record['artist'], _, record['title'] = title.partition(' - ')
                 verify(record)
             write_tags(path, record)
             saved = claim(path, output / proposed_name(record))
-            emit('downloaded', path=str(saved), title=title, key=record.get('key'), bpm=record.get('bpm'), key_source=record['key_source'], bpm_source=record['bpm_source'], warnings=record['warnings'], catalog=record.get('catalog'), index=index, count=len(files))
+            movie = None
+            if both:
+                kept = next((other for other in path.parent.glob(path.stem + '.*') if other.suffix.lower() in ('.mp4', '.mkv', '.webm', '.mov')), None)
+                if kept:
+                    write_tags(kept, record)
+                    movie = claim(kept, output / proposed_name({**record, 'source': str(kept)}))
+            acapella = None
+            if request.get('acapella'):
+                model = vocals.find_model(SUPPORT)
+                if model is None:
+                    emit('download_notice', message='Skipped the acapella: the vocal remover isn’t installed. Choose Get it under “Also make an acapella”.')
+                else:
+                    acapella = free_path(saved.with_name(f'{saved.stem} (Vocals).mp3'))
+                    with one_at_a_time(arguments.cancel):
+                        emit('download_progress', phase='Making the acapella', fraction=0, step='acapella')
+                        vocals.make_acapella(saved, acapella, model, tool('ffmpeg'), progress=lambda done, total: acapella_progress('Making the acapella', done, total), cancelled=lambda: cancelled(arguments.cancel))
+                    write_tags(acapella, {**record, 'title': record['title'] + ' (Vocals)'} if record.get('tag_identity') else record)
+            folder = request.get('song_folder')
+            unsure = {'key': any('key' in warning.lower() for warning in record['warnings']), 'bpm': any(re.search(r'tempo|bpm', warning, re.I) for warning in record['warnings'])}
+            named = bool(record.get('artist', '').strip()) and record['artist'].casefold() != 'unknown artist' and bool(record.get('title', '').strip())
+            needs_name = bool(folder) and (not named or request.get('ask') == 'unsure' and bool(record['warnings']))
+            provenance = {field: record[field] for field in ('bpm_source', 'key_source', 'warnings')}
+            if folder and not needs_name:
+                emit('download_progress', phase='Moving into a song folder', fraction=None, step='folder')
+                placed = file_song([(saved, False)] + ([(movie, False)] if movie else []) + ([(acapella, True)] if acapella else []), record['artist'], record['title'], record.get('key'), record.get('bpm'), folder, provenance)
+                saved, movie, acapella = placed[0], placed[1] if movie else None, placed[-1] if acapella else None
+            emit('downloaded', path=str(saved), video=str(movie) if movie else None, vocals=str(acapella) if acapella else None, filed=bool(folder) and not needs_name, needs_name=needs_name, artist=record.get('artist') or '', song=record.get('title') or title, title=title, key=record.get('key'), bpm=record.get('bpm'), key_unsure=unsure['key'], bpm_unsure=unsure['bpm'], key_source=record['key_source'], bpm_source=record['bpm_source'], warnings=record['warnings'], catalog=record.get('catalog'), index=index, count=len(files))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def model_status(arguments):
+    found = vocals.find_model(SUPPORT)
+    emit('model', path=str(found) if found else None)
+
+
+def get_model(arguments):
+    found = vocals.find_model(SUPPORT)
+    if found is None:
+        found = vocals.download_model(SUPPORT, lambda done, total: emit('model_progress', completed=done, total=total), lambda: cancelled(arguments.cancel))
+    emit('model', path=str(found))
+
+
+def file_song_operation(arguments):
+    """Moves a downloaded song and its acapella into a song folder once its name is known, or renames
+    the folder and files after the artist, title, key or BPM is corrected."""
+    request = json.loads(Path(arguments.request).read_text())
+    key = key_name(request.get('key')) if request.get('key') else None
+    bpm = numeric_bpm(request.get('bpm')) if request.get('bpm') not in (None, '') else None
+    if request.get('key') and key is None:
+        raise RuntimeError(f"“{request['key']}” isn’t a key Crate knows. Try something like Am, F#m or Eb.")
+    if request.get('bpm') not in (None, '') and bpm is None:
+        raise RuntimeError(f"“{request['bpm']}” isn’t a tempo. Enter a number like 140.")
+    artist, title = safe_component(request.get('artist', '')), safe_component(request.get('title', ''))
+    if not artist or not title:
+        raise RuntimeError('Enter both the artist and the song name.')
+    files = [(Path(item['path']), bool(item.get('vocals'))) for item in request['files'] if item.get('path') and Path(item['path']).is_file()]
+    if not files:
+        raise RuntimeError('The files moved or were deleted. Download the song again.')
+    provenance = {'bpm_source': 'entered in Crate', 'key_source': 'entered in Crate', 'warnings': []}
+    placed = file_song(files, artist, title, key, bpm, request['root'], provenance)
+    song_file = next((path for (source, vocal), path in zip(files, placed) if not vocal and path.suffix.lower() != '.mp4'), placed[0])
+    movie = next((path for (source, vocal), path in zip(files, placed) if not vocal and path.suffix.lower() == '.mp4' and path != song_file), None)
+    acapella = next((path for (source, vocal), path in zip(files, placed) if vocal), None)
+    emit('filed', path=str(song_file), video=str(movie) if movie else None, vocals=str(acapella) if acapella else None, artist=artist, song=title, key=key, bpm=bpm)
+
+
 def main():
     parser = argparse.ArgumentParser(description='Analyze audio, preview key/BPM filenames, then apply with verified backups.')
-    parser.add_argument('operation', choices=['scan', 'apply', 'undo', 'download', 'update-downloader', 'check', 'beat', 'spotify-lookup', 'spotify-features', 'spotify-discover'])
+    parser.add_argument('operation', choices=['scan', 'apply', 'undo', 'download', 'update-downloader', 'check', 'beat', 'spotify-lookup', 'spotify-features', 'spotify-discover', 'model-status', 'get-model', 'file-song', 'study-beat', 'recommend', 'ai-status', 'ai-usage', 'ai-sign-in', 'artist-search', 'find-links'])
     parser.add_argument('--request')
     parser.add_argument('--plan')
     parser.add_argument('--manifest')
@@ -1440,7 +1911,7 @@ def main():
             command([tool('ffprobe'), '-version'])
             emit('ready', engine=essentia.__version__, python=sys.version.split()[0], downloader=load_downloader().version.__version__, deno=command([tool('deno'), '--version']).decode().split()[1])
         else:
-            {'scan': scan, 'apply': apply, 'undo': undo, 'download': download, 'update-downloader': update_downloader, 'beat': analyze_beat, 'spotify-lookup': spotify_lookup, 'spotify-features': spotify_features, 'spotify-discover': spotify_discover}[arguments.operation](arguments)
+            {'scan': scan, 'apply': apply, 'undo': undo, 'download': download, 'update-downloader': update_downloader, 'beat': analyze_beat, 'spotify-lookup': spotify_lookup, 'spotify-features': spotify_features, 'spotify-discover': spotify_discover, 'model-status': model_status, 'get-model': get_model, 'file-song': file_song_operation, 'study-beat': study_beat, 'recommend': recommend_operation, 'find-links': find_links, 'ai-status': ai_status, 'ai-usage': ai_usage, 'ai-sign-in': ai_sign_in, 'artist-search': artist_search}[arguments.operation](arguments)
     except Cancelled as error:
         emit('cancelled', message=str(error))
         return 2

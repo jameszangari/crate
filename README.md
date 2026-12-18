@@ -12,7 +12,7 @@ A local Mac app for DJs and producers with three jobs, in the order you use them
     Artist - Song (Vocals).mp3
 ```
 
-![Three vocal picks for a beat in Crate's Recommend tab](docs/picks.png)
+![Three vocal picks for a beat in Crate's Recommend tab, each with its tempo change, key and Get Acapella](docs/picks.png)
 
 ## Install
 
@@ -22,11 +22,13 @@ Crate checks for a new version when it opens and every six hours. When one is ou
 
 ## Recommend
 
-![A beat with a request and two artists, ready for Get Song Ideas](docs/recommend.png)
+![The Recommend start screen: drop a beat, see which AI comes up with ideas and how much of its plan is used, and browse recent beats filtered to 150 BPM and up](docs/start.png)
 
 Crate opens on **Recommend** (⌘1). Drop a beat onto the window or click **Choose a Beat…**. In a few seconds Crate measures its key and BPM the same way as Download, and listens for the groove: where the snare lands (normal backbeat or half-time), how busy the kick is, hi-hat swing, how the energy changes every 8 bars, and which notes it uses most. The chips under the beat's name show what it found; a dashed key or BPM chip is a guess. The play button beside them plays the beat (⌘P), with a slider to jump around in it.
 
 **Artists.** When you already know who should be on the beat, add up to five under **Artists**: type a name and press Return (or paste the artist's Spotify link). If several Spotify artists share the name, pick the right one by their photo and best-known songs. The picks then come only from those artists' 10 most-played songs on Spotify, including songs they're featured on, plus their songs in your playlists when **Top 10 + my playlists** is chosen under Options. If fewer than three of those songs fit the beat, you get fewer picks and a note saying why. Recently used artists sit under the field for one click.
+
+![A beat ready for Get Song Ideas, with suggestions, artists and the options](docs/recommend.png)
 
 Then, optionally, say what you're after ("female vocals", "like early Drake") or tap a suggestion, and click **Get Song Ideas** (⌘Return). A progress bar estimates the time left from your recent searches, a checklist shows the step and how many look-ups it has made, and a live feed shows what it's looking for and which song or site it's checking. It usually takes 1–3 minutes; **Stop** cancels. You can switch tabs meanwhile: the Recommend tab shows a dot when the picks are ready, and a notification says so if Crate isn't in front.
 
@@ -46,6 +48,8 @@ Neither tool can listen to audio. With **Full beat details** chosen under **Opti
 - **Claude Code (or Codex) gets** Full beat details or **Just the basics** (name, key, BPM and feel). Full details are recommended, so the AI doesn't have to guess at the drums and melody.
 
 **Find Different Songs** asks what missed (too busy, wrong mood, too well known, the flow doesn't sit, wrong era, or anything else) and brings new songs. With **Remember this for future beats** ticked, Crate keeps that as a preference for every beat; it remembers what you like, never which songs won. Review or remove those in **What Crate Remembers…** in the gear menu. **Change Request** changes the request for the same beat and **Back to Your Picks** returns to the last answer. **New Beat**, at the top left, goes back to the start, where your recent beats keep their picks.
+
+![Hovering a recent beat shows its feel, picks and when they were made](docs/recent-peek.png)
 
 **Recent beats** on the welcome screen lists every beat you've added, with or without picks, and reopens it without listening or asking again. Search by beat, song or artist, filter by key, BPM or whether it has picks, and sort by most recent (the default), date added, name, BPM or key. **Show More** and **Show All** open the rest. Hover over one to see its picks and what you asked for. Remove one with its ✕, or all of them and the recent artists with **Clear Recent Beats & Artists** in **What Crate Remembers…**. They stay on this Mac in `~/Library/Application Support/Crate/`.
 

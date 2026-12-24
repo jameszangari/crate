@@ -206,11 +206,17 @@ def session(model_path):
     options.log_severity_level = 3
     if platform.machine() == 'x86_64':
         return _IntelSession(model_path, options)
-    providers = [provider for provider in ('CoreMLExecutionProvider', 'CPUExecutionProvider') if provider in onnxruntime.get_available_providers()]
-    try:
-        return onnxruntime.InferenceSession(str(model_path), options, providers=providers)
-    except Exception:
+    if 'CoreMLExecutionProvider' not in onnxruntime.get_available_providers():
         return onnxruntime.InferenceSession(str(model_path), options, providers=['CPUExecutionProvider'])
+    # As an ML program on the graphics card the model runs about 3.5 times as fast as Core ML's default
+    # (a 3-minute song in 6 s instead of 23 s on an M4 Max) with the same vocals, 57 dB apart.
+    # The Neural Engine is several times slower for this model, so it is left out.
+    for coreml in ({'ModelFormat': 'MLProgram', 'MLComputeUnits': 'CPUAndGPU'}, {}):
+        try:
+            return onnxruntime.InferenceSession(str(model_path), options, providers=[('CoreMLExecutionProvider', coreml), 'CPUExecutionProvider'])
+        except Exception:
+            continue
+    return onnxruntime.InferenceSession(str(model_path), options, providers=['CPUExecutionProvider'])
 
 
 def separate(mix, model, progress=None, cancelled=None):

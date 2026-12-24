@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -403,6 +404,9 @@ def prompt(request, images, key_name):
     elif beat.get('chips'):
         lines.append('Feel: ' + ', '.join(beat['chips']) + '.')
     lines += ['', '## The request', request.get('prompt', '').strip() or 'No extra request: find the best vocals for this beat.']
+    if request.get('lookups'):
+        limit = request['lookups']
+        lines.append(f'Look-up limit: at most {limit} look-ups in all, web searches and page reads together, so the producer gets picks sooner. Crate turns away any past that. Plan for it: spend about two thirds finding candidates and the rest checking the top three. One reliable source per pick is enough. When they run out, answer with what you have.')
     if request.get('exact'):
         lines.append('Exact matches only: the original tempo must land on the beat’s grid (same, half or double) with no tempo change, in the same or relative key at original pitch. Leave out near matches.')
     if request.get('pool'):
@@ -428,8 +432,11 @@ def prompt(request, images, key_name):
 class Progress:
     """Tells the app which step is running, how many look-ups there have been, and what is happening right now."""
 
-    def __init__(self, emit):
+    def __init__(self, emit, limit=None, enforced=False):
         self.emit = emit
+        self.limit = limit
+        # Only Claude Code can be stopped at the limit; Codex is asked to keep to it.
+        self.enforced = enforced
         self.step = -1
         self.lookups = 0
         self.last = None
@@ -447,11 +454,17 @@ class Progress:
             self.emit('recommend_activity', activity=kind, text=text)
 
     def count(self):
+        """False once the limit is used up: Crate turns the look-up away, so it neither counts nor shows."""
+        if self.enforced and self.limit and self.lookups >= self.limit:
+            self.activity('think', f'Used all {self.limit} look-ups, so it’s going with what it found')
+            return False
         self.lookups += 1
-        self.to(2, f'{self.lookups} {"look-up" if self.lookups == 1 else "look-ups"}')
+        self.to(2, f'{self.lookups}/{self.limit} look-ups' if self.limit and self.lookups <= self.limit else f'{self.lookups} {"look-up" if self.lookups == 1 else "look-ups"}')
+        return True
 
     def search(self, query):
-        self.count()
+        if not self.count():
+            return
         query = query or ''
         # Search operators and site names say nothing to a producer; the song or sound being looked up does.
         words = re.sub(r'\bsite:\S+|[“”"]|\b(?:OR|AND)\b', ' ', query)
@@ -465,7 +478,8 @@ class Progress:
             self.activity('search', 'Searching: ' + ' '.join(words.split()))
 
     def read(self, url):
-        self.count()
+        if not self.count():
+            return
         site = re.sub(r'^www\.', '', urllib.parse.urlparse(url or '').netloc)
         if site:
             self.activity('read', f'Reading {site}')
@@ -503,6 +517,29 @@ def stream(arguments, folder, cancelled, on_line):
             process.kill()
         log.close()
     return process.returncode, (Path(folder) / 'ai-stderr.log').read_text(errors='replace')
+
+
+# Claude Code runs this before each web search or page read; exit code 2 turns the look-up away and tells Claude why.
+LIMIT_HOOK = r'''
+import fcntl, sys
+limit = int(sys.argv[1])
+with open(sys.argv[2], 'a+') as counter:
+    fcntl.flock(counter, fcntl.LOCK_EX)
+    counter.seek(0)
+    used = len(counter.read())
+    counter.write('.')
+if used >= limit:
+    print(f'Look-up limit reached: all {limit} are used. Do not search or read pages again. Write the answer now with what you found, and say in verification what is left unchecked.', file=sys.stderr)
+    sys.exit(2)
+'''
+
+
+def limit_settings(folder, limit):
+    """Settings for Claude Code that hold it to the look-up limit."""
+    script = Path(folder) / 'lookup-limit.py'
+    script.write_text(LIMIT_HOOK)
+    command = ' '.join(shlex.quote(part) for part in (sys.executable, '-I', str(script), str(limit), str(Path(folder) / 'lookups-used')))
+    return json.dumps({'hooks': {'PreToolUse': [{'matcher': 'WebSearch|WebFetch', 'hooks': [{'type': 'command', 'command': command}]}]}})
 
 
 def run_claude(path, text, folder, images, progress, cancelled):
@@ -551,7 +588,10 @@ def run_claude(path, text, folder, images, progress, cancelled):
 
     arguments = [path, '-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages', '--json-schema', json.dumps(SCHEMA), '--system-prompt', RULES,
                  '--tools', 'Read,WebSearch,WebFetch', '--allowedTools', 'Read(./**)', 'WebSearch', 'WebFetch', '--permission-mode', 'dontAsk',
-                 '--setting-sources', '', '--strict-mcp-config', '--no-session-persistence', '--disable-slash-commands', text]
+                 '--setting-sources', '', '--strict-mcp-config', '--no-session-persistence', '--disable-slash-commands']
+    if progress.limit:
+        arguments += ['--settings', limit_settings(folder, progress.limit)]
+    arguments.append(text)
     progress.to(0)
     code, log = stream(arguments, folder, cancelled, on_line)
     answer = result.get('structured_output')
@@ -689,8 +729,8 @@ def song_pool(backend, request, arguments):
 def run(backend, arguments):
     request = json.loads(Path(arguments.request).read_text())
     folder = Path(arguments.request).parent
-    progress = Progress(backend.emit)
     engine = request.get('engine') or 'crate'
+    progress = Progress(backend.emit, request.get('lookups') or None, engine == 'claude')
     images = [image for image in request['beat'].get('images') or [] if request.get('study') and Path(image).is_file()]
     # The tool only reads inside its working folder, so the pictures are copied into it.
     local = []

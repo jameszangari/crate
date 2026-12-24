@@ -440,6 +440,11 @@ final class RecommendStore: ObservableObject {
     @Published var exactOnly = UserDefaults.standard.bool(forKey: "recommendExactOnly") {
         didSet { UserDefaults.standard.set(exactOnly, forKey: "recommendExactOnly") }
     }
+    /// The most web searches and page reads the AI may make, or 0 for no limit.
+    static let lookupLimits = [0, 30, 20, 10]
+    @Published var lookupLimit = UserDefaults.standard.integer(forKey: "recommendLookupLimit") {
+        didSet { UserDefaults.standard.set(lookupLimit, forKey: "recommendLookupLimit") }
+    }
     @Published var letAIStudy = UserDefaults.standard.object(forKey: "recommendLetAIStudy") as? Bool ?? true {
         didSet { UserDefaults.standard.set(letAIStudy, forKey: "recommendLetAIStudy") }
     }
@@ -569,6 +574,7 @@ final class RecommendStore: ObservableObject {
         var request: [String: Any] = ["engine": ai.engineID, "study": letAIStudy, "prompt": prompt, "exact": exactOnly, "memory": memory, "beat": beat.dictionary]
         if let feedback { request["feedback"] = feedback; request["exclude"] = suggested(for: beat) }
         if !artists.chosen.isEmpty { request["artists"] = artists.chosen }
+        if lookupLimit > 0 { request["lookups"] = lookupLimit }
         if onlyPlaylists {
             let songs = playlists.songs
             guard !songs.isEmpty else {
@@ -584,7 +590,9 @@ final class RecommendStore: ObservableObject {
         details = [:]
         activity = []
         note = nil
-        expected = Self.expectedSeconds(ai.engineID)
+        // A limit on look-ups changes how long a search takes, so each limit keeps its own times.
+        let timing = ai.usesAI && lookupLimit > 0 ? "\(ai.engineID)-\(lookupLimit)" : ai.engineID
+        expected = Self.expectedSeconds(timing)
         startedAt = Date()
         let previous = answer
         answer = nil
@@ -605,7 +613,7 @@ final class RecommendStore: ObservableObject {
                 case "recommendations":
                     self.answer = event["answer"] as? [String: Any]
                     self.answerEngine = event["engine"] as? String ?? "crate"
-                    if let seconds = event["seconds"] as? Double { Self.recordSeconds(seconds, engine: self.answerEngine) }
+                    if let seconds = event["seconds"] as? Double { Self.recordSeconds(seconds, engine: timing) }
                     self.answerPrompt = asked
                     self.answerArtists = askedArtists.compactMap { $0["name"] as? String }
                     self.answerArtistData = askedArtists
@@ -652,6 +660,10 @@ final class RecommendStore: ObservableObject {
     /// The middle of the last five runs with this tool, or a typical time before there are any.
     private static func expectedSeconds(_ engine: String) -> Double {
         let past = ((UserDefaults.standard.dictionary(forKey: "recommendSeconds")?[engine]) as? [Double] ?? []).sorted()
+        if past.isEmpty, let dash = engine.firstIndex(of: "-") {
+            // No times yet with this limit: guess from the times with none, cut in proportion to the limit.
+            return max(30, expectedSeconds(String(engine[..<dash])) * min(1, (Double(engine[engine.index(after: dash)...]) ?? 30) / 30))
+        }
         return past.isEmpty ? ["claude": 190, "codex": 95][engine] ?? 30 : max(10, past[past.count / 2])
     }
 
@@ -1557,6 +1569,9 @@ struct RequestCard: View {
         ChoiceRow(stacked: wide, title: "Key and tempo", off: "Can be adjusted", on: "Must already match", isOn: $store.exactOnly,
                   note: store.exactOnly ? "Only songs that fit your beat as they are, with no pitch or tempo change. You may get fewer picks." : "Looks for vocals that fit at their original pitch. The tempo may change; pitch only as a last resort, and the pick says how much.")
         if ai.usesAI {
+            ChoiceRow(stacked: wide, title: "Look-ups", choices: RecommendStore.lookupLimits.map { ($0, $0 == 0 ? "No limit" : "Up to \($0)") }, selection: $store.lookupLimit,
+                      note: store.lookupLimit == 0 ? "\(ai.label) searches until it’s happy with the picks. Most thorough, slowest."
+                          : "\(ai.label) stops after \(store.lookupLimit) web searches and page reads and answers with what it found. Faster, with less checking." + (ai.engineID == "codex" ? " Codex is asked to keep to it, but Crate can’t stop it." : ""))
             ChoiceRow(stacked: wide, title: "\(ai.label) gets", off: "Just the basics", on: "Full beat details", isOn: $store.letAIStudy, onFirst: true,
                       note: store.letAIStudy ? "Recommended. Crate describes your drums, bass and melody, with two charts of the beat. The audio stays on your Mac." : "Only the name, key, BPM and feel. \(ai.label) has to guess at your drums and melody, so picks may fit less well.")
         }
@@ -1566,6 +1581,7 @@ struct RequestCard: View {
     private var changed: [String] {
         [store.onlyPlaylists ? (named ? "Top 10 + my playlists" : "My playlists only") : nil,
          store.exactOnly ? "Key and tempo must match" : nil,
+         ai.usesAI && store.lookupLimit > 0 ? "Up to \(store.lookupLimit) look-ups" : nil,
          ai.usesAI && !store.letAIStudy ? "\(ai.label) gets just the basics" : nil].compactMap { $0 }
     }
 
@@ -1586,19 +1602,29 @@ struct ChoiceRow: View {
     /// The title above the choice instead of beside it, for a narrow column.
     var stacked = false
     let title: String
-    let off: String
-    let on: String
-    @Binding var isOn: Bool
-    var onFirst = false
+    let choices: [(tag: Int, label: String)]
+    @Binding var selection: Int
     let note: String
+
+    init(stacked: Bool = false, title: String, off: String, on: String, isOn: Binding<Bool>, onFirst: Bool = false, note: String) {
+        self.init(stacked: stacked, title: title, choices: onFirst ? [(1, on), (0, off)] : [(0, off), (1, on)],
+                  selection: Binding(get: { isOn.wrappedValue ? 1 : 0 }, set: { isOn.wrappedValue = $0 == 1 }), note: note)
+    }
+
+    init(stacked: Bool = false, title: String, choices: [(Int, String)], selection: Binding<Int>, note: String) {
+        self.stacked = stacked
+        self.title = title
+        self.choices = choices.map { (tag: $0.0, label: $0.1) }
+        self._selection = selection
+        self.note = note
+    }
 
     var body: some View {
         Stack(vertical: stacked, rowAlignment: .firstTextBaseline, spacing: stacked ? 6 : 12) {
             Text(title).font(.system(size: 13, weight: stacked ? .medium : .regular)).frame(width: stacked ? nil : Self.titleWidth, alignment: .leading)
             VStack(alignment: .leading, spacing: 5) {
-                Picker(title, selection: $isOn) {
-                    Text(onFirst ? on : off).tag(onFirst)
-                    Text(onFirst ? off : on).tag(!onFirst)
+                Picker(title, selection: $selection) {
+                    ForEach(choices, id: \.tag) { choice in Text(choice.label).tag(choice.tag) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -1775,7 +1801,7 @@ struct WorkingCard: View {
                 if ai.usesAI {
                     // Beside the steps when there's room, under them when there isn't; either way it takes the height that's left.
                     Stack(vertical: width < 880, rowAlignment: .top, spacing: width >= 880 ? 24 : 16) {
-                        // A set width with room for “100 look-ups”, so the panel beside it stays put as the count grows.
+                        // A set width with room for “100 look-ups” or “30/30 look-ups”, so the panel beside it stays put as the count grows.
                         steps.frame(width: width >= 880 ? 390 : nil, alignment: .leading)
                         live
                     }
